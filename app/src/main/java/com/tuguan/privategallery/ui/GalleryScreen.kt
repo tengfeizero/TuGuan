@@ -6,6 +6,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -14,7 +15,9 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.matchParentSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -324,22 +327,36 @@ private fun ImageViewerScreen(
     val meta = images[index]
     var bitmap by remember { mutableStateOf<Bitmap?>(null) }
     LaunchedEffect(meta.id) {
+        bitmap = null
         vm.loadBitmap(meta.id, thumbnail = false) { bitmap = it }
     }
 
     Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
+        // 吞掉图片区域的点击，避免穿透到底层图库卡片，误触重命名/删除按钮。
+        Box(
+            modifier = Modifier
+                .matchParentSize()
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = {}
+                )
+        )
+
         bitmap?.let {
             Image(
                 bitmap = it.asImageBitmap(),
                 contentDescription = meta.displayName,
                 modifier = Modifier.fillMaxSize(),
-                contentScale = ContentScale.Fit
+                contentScale = ContentScale.Crop
             )
         }
 
         Row(
             modifier = Modifier
                 .align(Alignment.TopStart)
+                .fillMaxWidth()
+                .background(Color.Black.copy(alpha = 0.45f))
                 .padding(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -358,19 +375,25 @@ private fun ImageViewerScreen(
         Row(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .padding(16.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                .fillMaxWidth()
+                .background(Color.Black.copy(alpha = 0.45f))
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.SpaceEvenly,
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Button(onClick = { if (index > 0) onIndexChange(index - 1) }, enabled = index > 0) {
-                Text("上一张")
+            IconButton(
+                onClick = { if (index > 0) onIndexChange(index - 1) },
+                enabled = index > 0
+            ) {
+                Icon(Icons.Filled.ArrowBack, contentDescription = "上一张", tint = Color.White)
             }
             Button(onClick = onSlideshow) { Text("幻灯片") }
             Button(onClick = { onExport(meta) }) { Text("导出") }
-            Button(
+            IconButton(
                 onClick = { if (index < images.lastIndex) onIndexChange(index + 1) },
                 enabled = index < images.lastIndex
             ) {
-                Text("下一张")
+                Icon(Icons.Filled.ArrowForward, contentDescription = "下一张", tint = Color.White)
             }
         }
     }
@@ -387,9 +410,11 @@ private fun SlideshowScreen(
     var playing by remember { mutableStateOf(true) }
     var showControls by remember { mutableStateOf(true) }
 
-    val meta = images[index.coerceIn(images.indices)]
+    val safeIndex = index.coerceIn(images.indices)
+    val meta = images[safeIndex]
     var bitmap by remember { mutableStateOf<Bitmap?>(null) }
     LaunchedEffect(meta.id) {
+        bitmap = null
         vm.loadBitmap(meta.id, thumbnail = false) { bitmap = it }
     }
 
@@ -404,14 +429,24 @@ private fun SlideshowScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
-            .clickable { showControls = !showControls }
     ) {
+        // 只在图片区域响应“显示/隐藏控制栏”，按钮区域不会被父布局抢走点击。
+        Box(
+            modifier = Modifier
+                .matchParentSize()
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = { showControls = !showControls }
+                )
+        )
+
         bitmap?.let {
             Image(
                 bitmap = it.asImageBitmap(),
                 contentDescription = meta.displayName,
                 modifier = Modifier.fillMaxSize(),
-                contentScale = ContentScale.Fit
+                contentScale = ContentScale.Crop
             )
         }
 
@@ -419,6 +454,8 @@ private fun SlideshowScreen(
             Row(
                 modifier = Modifier
                     .align(Alignment.TopStart)
+                    .fillMaxWidth()
+                    .background(Color.Black.copy(alpha = 0.45f))
                     .padding(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -426,7 +463,7 @@ private fun SlideshowScreen(
                     Icon(Icons.Filled.Close, contentDescription = "退出幻灯片", tint = Color.White)
                 }
                 Text(
-                    text = "${index + 1}/${images.size}  ${meta.displayName}",
+                    text = "${safeIndex + 1}/${images.size}  ${meta.displayName}",
                     color = Color.White,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -437,22 +474,25 @@ private fun SlideshowScreen(
             Row(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
-                    .padding(16.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    .fillMaxWidth()
+                    .background(Color.Black.copy(alpha = 0.45f))
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Button(onClick = { index = (index - 1 + images.size) % images.size }) {
-                    Text("上一张")
+                IconButton(onClick = { index = (index - 1 + images.size) % images.size }) {
+                    Icon(Icons.Filled.ArrowBack, contentDescription = "上一张", tint = Color.White)
                 }
                 Button(onClick = { playing = !playing }) {
                     Icon(
                         if (playing) Icons.Filled.Pause else Icons.Filled.PlayArrow,
                         contentDescription = null
                     )
-                    Spacer(Modifier.padding(4.dp))
+                    Spacer(Modifier.width(6.dp))
                     Text(if (playing) "暂停" else "播放")
                 }
-                Button(onClick = { index = (index + 1) % images.size }) {
-                    Text("下一张")
+                IconButton(onClick = { index = (index + 1) % images.size }) {
+                    Icon(Icons.Filled.ArrowForward, contentDescription = "下一张", tint = Color.White)
                 }
             }
         }
