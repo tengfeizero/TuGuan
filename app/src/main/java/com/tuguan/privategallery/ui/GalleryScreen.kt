@@ -3,6 +3,7 @@ package com.tuguan.privategallery.ui
 import android.graphics.Bitmap
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -18,8 +19,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.requiredHeight
-import androidx.compose.foundation.layout.requiredWidth
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -74,11 +73,12 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.tuguan.privategallery.data.ImageMeta
@@ -499,30 +499,46 @@ private fun ImageViewerScreen(
             val imageW = origW.toFloat()
             val imageH = origH.toFloat()
             val fitScale = minOf(1f, viewportW / imageW, viewportH / imageH)
-            val minZoom = 1f
             val maxZoom = 1f / fitScale
-            val curZoom = zoom.coerceIn(minZoom, maxZoom)
+            val curZoom = zoom.coerceIn(1f, maxZoom)
             val scale = fitScale * curZoom
 
-            Image(
-                bitmap = shown.asImageBitmap(),
-                contentDescription = meta.displayName,
-                modifier = Modifier
-                    .requiredWidth(with(density) { imageW.toDp() })
-                    .requiredHeight(with(density) { imageH.toDp() })
-                    .graphicsLayer {
-                        scaleX = scale
-                        scaleY = scale
-                        translationX = (viewportW - imageW) / 2f + pan.x
-                        translationY = (viewportH - imageH) / 2f + pan.y
-                    },
-                contentScale = ContentScale.FillBounds
-            )
-        }
+            // 用 Canvas 按「源矩形→目标矩形」绘制可见部分，
+            // 避免给超长截图建立与原图同高的离屏图层（会超出 GPU 纹理上限，只画出一个角）。
+            val imgBitmap = shown.asImageBitmap()
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val dispW = imageW * scale
+                val dispH = imageH * scale
+                val originX = (viewportW - dispW) / 2f + pan.x
+                val originY = (viewportH - dispH) / 2f + pan.y
 
-        if (origW > 0 && origH > 0) {
-            val imageW = origW.toFloat()
-            val imageH = origH.toFloat()
+                val srcLeft = ((0f - originX) / scale).coerceIn(0f, imageW)
+                val srcTop = ((0f - originY) / scale).coerceIn(0f, imageH)
+                val srcRight = ((viewportW - originX) / scale).coerceIn(0f, imageW)
+                val srcBottom = ((viewportH - originY) / scale).coerceIn(0f, imageH)
+                val srcW = srcRight - srcLeft
+                val srcH = srcBottom - srcTop
+                if (srcW <= 0f || srcH <= 0f) return@Canvas
+
+                // 预览图是降采样的，源坐标要映射到位图像素。
+                val kx = imgBitmap.width / imageW
+                val ky = imgBitmap.height / imageH
+
+                drawImage(
+                    image = imgBitmap,
+                    srcOffset = IntOffset((srcLeft * kx).toInt(), (srcTop * ky).toInt()),
+                    srcSize = IntSize((srcW * kx).toInt().coerceAtLeast(1), (srcH * ky).toInt().coerceAtLeast(1)),
+                    dstOffset = IntOffset(
+                        (originX + srcLeft * scale).toInt(),
+                        (originY + srcTop * scale).toInt()
+                    ),
+                    dstSize = IntSize(
+                        (srcW * scale).toInt().coerceAtLeast(1),
+                        (srcH * scale).toInt().coerceAtLeast(1)
+                    )
+                )
+            }
+
             Box(
                 modifier = Modifier
                     .fillMaxSize()
