@@ -89,7 +89,7 @@ fun PatternLockView(
                 )
             }
     ) {
-        val points = gridPoints(size)
+        val points = gridPoints(IntSize(size.width.toInt(), size.height.toInt()))
         val stroke = 4.dp.toPx()
 
         for (i in 1 until path.size) {
