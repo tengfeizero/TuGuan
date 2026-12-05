@@ -205,6 +205,73 @@ class ImageRepository(private val context: Context) {
         bitmap
     }
 
+    /**
+     * 查看大图：一次解密分两段回调——先回预览图（并带上原图像素尺寸），再回原图。
+     * 避免预览与原图各自把大文件解密一遍。回调切回主线程执行。
+     */
+    suspend fun loadForViewer(
+        id: String,
+        onPreview: (Bitmap, Int, Int) -> Unit,
+        onFull: (Bitmap) -> Unit
+    ) {
+        val cachedFull = withContext(Dispatchers.IO) {
+            synchronized(bitmapCache) { bitmapCache.get("orig:$id") }
+        }
+        if (cachedFull != null) {
+            onFull(cachedFull)
+            return
+        }
+
+        val prepared = withContext(Dispatchers.IO) {
+            val file = File(imageDir, "$id.enc")
+            if (!file.exists()) return@withContext null
+            val plain = try {
+                crypto.decrypt(file.readBytes())
+            } catch (e: Exception) {
+                return@withContext null
+            }
+
+            // 只解码文件头部拿原始像素尺寸，代价可忽略；缩放模型以原图尺寸为准。
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(plain, 0, plain.size, bounds)
+
+            val preview = synchronized(bitmapCache) { bitmapCache.get("fit:$id") }
+                ?: decodeSampled(plain, 2048)?.also {
+                    synchronized(bitmapCache) { bitmapCache.put("fit:$id", it) }
+                }
+            Triple(bounds.outWidth, bounds.outHeight, preview) to plain
+        } ?: return
+
+        val (origW, origH, preview) = prepared.first
+        val plain = prepared.second
+        if (preview != null && origW > 0 && origH > 0) {
+            withContext(Dispatchers.Main) { onPreview(preview, origW, origH) }
+        }
+
+        val full = withContext(Dispatchers.IO) {
+            try {
+                BitmapFactory.decodeByteArray(
+                    plain, 0, plain.size,
+                    BitmapFactory.Options().apply {
+                        inSampleSize = 1
+                        inScaled = false
+                        inPreferredConfig = Bitmap.Config.ARGB_8888
+                    }
+                )
+            } catch (e: OutOfMemoryError) {
+                decodeSampled(plain, 2048)
+            } catch (e: Exception) {
+                null
+            }
+        }
+        if (full != null) {
+            withContext(Dispatchers.IO) {
+                synchronized(bitmapCache) { bitmapCache.put("orig:$id", full) }
+            }
+            onFull(full)
+        }
+    }
+
     private fun queryDisplayName(uri: Uri): String? {
         val projection = arrayOf(OpenableColumns.DISPLAY_NAME)
         val cursor: android.database.Cursor? = context.contentResolver.query(

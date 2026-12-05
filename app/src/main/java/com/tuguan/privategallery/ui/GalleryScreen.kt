@@ -6,7 +6,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -388,17 +388,40 @@ private fun ImageViewerScreen(
 ) {
     val meta = images[index]
     val density = LocalDensity.current
-    // 预览图（降采样，快）先显示，原图解码好后替换，避免长时间黑屏。
-    var preview by remember { mutableStateOf<Bitmap?>(null) }
-    var bitmap by remember { mutableStateOf<Bitmap?>(null) }
+
+    // 图库网格的缩略图已有缓存，秒出；预览与原图由一次解密分两段送达。
+    var thumb by remember(meta.id) { mutableStateOf<Bitmap?>(null) }
+    var preview by remember(meta.id) { mutableStateOf<Bitmap?>(null) }
+    var bitmap by remember(meta.id) { mutableStateOf<Bitmap?>(null) }
+    // 原图像素尺寸（来自文件头），缩放模型始终以它为准。
+    var origW by remember(meta.id) { mutableStateOf(0) }
+    var origH by remember(meta.id) { mutableStateOf(0) }
+
+    // zoom 为相对“初始全图”的倍数：1 = 全图恰好放进屏幕；上限 = 原图 1:1。
+    var zoom by remember(meta.id) { mutableStateOf(1f) }
+    // pan 相对屏幕中心的偏移（像素）。
     var pan by remember(meta.id) { mutableStateOf(Offset.Zero) }
 
     LaunchedEffect(meta.id) {
+        thumb = null
         preview = null
         bitmap = null
+        origW = 0
+        origH = 0
+        zoom = 1f
         pan = Offset.Zero
-        vm.loadBitmap(meta.id, thumbnail = false) { preview = it }
-        vm.loadOriginalBitmap(meta.id) { bitmap = it }
+        vm.loadBitmap(meta.id, thumbnail = true) { thumb = it }
+        vm.loadForViewer(
+            meta.id,
+            onPreview = { bmp, w, h ->
+                preview = bmp
+                if (origW == 0) { origW = w; origH = h }
+            },
+            onFull = { bmp ->
+                bitmap = bmp
+                if (origW == 0) { origW = bmp.width; origH = bmp.height }
+            }
+        )
     }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize().background(Color.Black)) {
@@ -416,52 +439,87 @@ private fun ImageViewerScreen(
                 )
         )
 
-        // 原图还没解码好时，先等比显示预览图 + 转圈，避免纯黑等待。
-        if (bitmap == null && preview != null) {
-            Image(
-                bitmap = preview!!.asImageBitmap(),
-                contentDescription = meta.displayName,
-                modifier = Modifier.fillMaxSize(),
-                contentScale = ContentScale.Fit
-            )
+        // 原图尺寸还没解析好时，先等比显示缩略图占位 + 转圈，秒开不黑屏。
+        if (origW <= 0) {
+            thumb?.let {
+                Image(
+                    bitmap = it.asImageBitmap(),
+                    contentDescription = meta.displayName,
+                    modifier = Modifier.fillMaxSize(),
+                    contentScale = ContentScale.Fit
+                )
+            }
             CircularProgressIndicator(
                 modifier = Modifier.align(Alignment.Center),
                 color = WeChatColors.Green
             )
         }
 
-        bitmap?.let { bmp ->
-            val imageW = bmp.width.toFloat()
-            val imageH = bmp.height.toFloat()
-            // 图片大于屏幕时允许左右/上下拖动，边界内不允许拖出空白。
-            val overflowX = maxOf(0f, imageW - viewportW)
-            val overflowY = maxOf(0f, imageH - viewportH)
-            val minPanX = -overflowX / 2f
-            val maxPanX = overflowX / 2f
-            val minPanY = -overflowY / 2f
-            val maxPanY = overflowY / 2f
+        val shown = bitmap ?: preview
+        if (shown != null && origW > 0 && origH > 0) {
+            val imageW = origW.toFloat()
+            val imageH = origH.toFloat()
+            // 初始：整图等比放进屏幕且不放大超过原图；最大缩放到原图 1:1；缩回初始为止。
+            val fitScale = minOf(1f, viewportW / imageW, viewportH / imageH)
+            val minZoom = 1f
+            val maxZoom = 1f / fitScale
+            val curZoom = zoom.coerceIn(minZoom, maxZoom)
+            val scale = fitScale * curZoom
 
             Image(
-                bitmap = bmp.asImageBitmap(),
+                bitmap = shown.asImageBitmap(),
                 contentDescription = meta.displayName,
                 modifier = Modifier
-                    // requiredSize 让图片保持原始像素尺寸，不会被父布局约束压缩。
+                    // 布局尺寸 = 原图像素，缩放交给 graphicsLayer，拖动手感更跟手。
                     .requiredWidth(with(density) { imageW.toDp() })
                     .requiredHeight(with(density) { imageH.toDp() })
                     .graphicsLayer {
+                        scaleX = scale
+                        scaleY = scale
                         translationX = (viewportW - imageW) / 2f + pan.x
                         translationY = (viewportH - imageH) / 2f + pan.y
-                    }
-                    .pointerInput(meta.id) {
-                        detectDragGestures { change, dragAmount ->
-                            change.consume()
-                            pan = Offset(
-                                x = (pan.x + dragAmount.x).coerceIn(minPanX, maxPanX),
-                                y = (pan.y + dragAmount.y).coerceIn(minPanY, maxPanY)
-                            )
-                        }
                     },
-                contentScale = ContentScale.None
+                // 预览图是降采样的，要铺满“原图像素”布局框；框与图同宽高比，等比无拉伸。
+                contentScale = ContentScale.FillBounds
+            )
+        }
+
+        // 手势层：双指缩放（原图 1:1 ↔ 初始全图）、单指/双指拖动查看，坐标就是屏幕坐标。
+        if (origW > 0 && origH > 0) {
+            val imageW = origW.toFloat()
+            val imageH = origH.toFloat()
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .pointerInput(meta.id) {
+                        detectTransformGestures { centroid, panChange, zoomChange, _ ->
+                            val fitScale = minOf(1f, viewportW / imageW, viewportH / imageH)
+                            val minZoom = 1f
+                            val maxZoom = 1f / fitScale
+                            val oldZoom = zoom.coerceIn(minZoom, maxZoom)
+                            val newZoom = (oldZoom * zoomChange).coerceIn(minZoom, maxZoom)
+                            val ratio = newZoom / oldZoom
+
+                            // 以双指中心为锚点缩放，再叠加位移。
+                            val centerX = viewportW / 2f + pan.x
+                            val centerY = viewportH / 2f + pan.y
+                            var newPanX = centroid.x - (centroid.x - centerX) * ratio -
+                                viewportW / 2f + panChange.x
+                            var newPanY = centroid.y - (centroid.y - centerY) * ratio -
+                                viewportH / 2f + panChange.y
+
+                            // 图片大出屏幕多少，就允许拖动多少；小图不许拖出空白。
+                            val dispW = imageW * fitScale * newZoom
+                            val dispH = imageH * fitScale * newZoom
+                            val halfX = maxOf(0f, (dispW - viewportW) / 2f)
+                            val halfY = maxOf(0f, (dispH - viewportH) / 2f)
+                            newPanX = newPanX.coerceIn(-halfX, halfX)
+                            newPanY = newPanY.coerceIn(-halfY, halfY)
+
+                            zoom = newZoom
+                            pan = Offset(newPanX, newPanY)
+                        }
+                    }
             )
         }
 
@@ -534,7 +592,13 @@ private fun SlideshowScreen(
     LaunchedEffect(index, playing) {
         if (playing) {
             delay(3000)
-            index = (index + 1) % images.size
+            if (index < images.lastIndex) {
+                index = index + 1
+            } else {
+                // 播到最后一张就停，不再循环。
+                playing = false
+                showControls = true
+            }
         }
     }
 
