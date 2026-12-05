@@ -153,6 +153,34 @@ class ImageRepository(private val context: Context) {
         }
     }
 
+    /**
+     * 查看大图时按原始像素解码，不降采样、不按屏幕密度缩放。
+     * 只有内存不足时才退回 2048 采样，避免整张图显示不出来。
+     */
+    suspend fun loadOriginalBitmap(id: String): Bitmap? = withContext(Dispatchers.IO) {
+        val file = File(imageDir, "$id.enc")
+        if (!file.exists()) return@withContext null
+        val plain = try {
+            crypto.decrypt(file.readBytes())
+        } catch (e: Exception) {
+            return@withContext null
+        }
+        try {
+            BitmapFactory.decodeByteArray(
+                plain, 0, plain.size,
+                BitmapFactory.Options().apply {
+                    inSampleSize = 1
+                    inScaled = false
+                    inPreferredConfig = Bitmap.Config.ARGB_8888
+                }
+            )
+        } catch (e: OutOfMemoryError) {
+            decodeSampled(plain, 2048)
+        } catch (e: Exception) {
+            null
+        }
+    }
+
     private fun queryDisplayName(uri: Uri): String? {
         val projection = arrayOf(OpenableColumns.DISPLAY_NAME)
         val cursor: android.database.Cursor? = context.contentResolver.query(
@@ -201,6 +229,7 @@ class ImageRepository(private val context: Context) {
 
         val options = BitmapFactory.Options().apply {
             inSampleSize = sample
+            inScaled = false
             inPreferredConfig = Bitmap.Config.ARGB_8888
         }
         return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)

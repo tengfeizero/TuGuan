@@ -6,9 +6,11 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -64,9 +66,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.toDp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.tuguan.privategallery.data.ImageMeta
 import com.tuguan.privategallery.ui.theme.WeChatColors
@@ -317,7 +322,7 @@ private fun ImageListItem(
                         bitmap = it.asImageBitmap(),
                         contentDescription = meta.displayName,
                         modifier = Modifier.fillMaxSize(),
-                        contentScale = ContentScale.Crop
+                        contentScale = ContentScale.Fit
                     )
                 } ?: Icon(
                     Icons.Filled.Image,
@@ -378,13 +383,20 @@ private fun ImageViewerScreen(
     onExport: (ImageMeta) -> Unit
 ) {
     val meta = images[index]
+    val density = LocalDensity.current
     var bitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var pan by remember(meta.id) { mutableStateOf(Offset.Zero) }
+
     LaunchedEffect(meta.id) {
         bitmap = null
-        vm.loadBitmap(meta.id, thumbnail = false) { bitmap = it }
+        pan = Offset.Zero
+        vm.loadOriginalBitmap(meta.id) { bitmap = it }
     }
 
-    Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
+    BoxWithConstraints(modifier = Modifier.fillMaxSize().background(Color.Black)) {
+        val viewportW = with(density) { maxWidth.toPx() }
+        val viewportH = with(density) { maxHeight.toPx() }
+
         // 吞掉图片区域的点击，避免穿透到底层图库卡片，误触重命名/删除按钮。
         Box(
             modifier = Modifier
@@ -396,12 +408,37 @@ private fun ImageViewerScreen(
                 )
         )
 
-        bitmap?.let {
+        bitmap?.let { bmp ->
+            val imageW = bmp.width.toFloat()
+            val imageH = bmp.height.toFloat()
+            // 图片大于屏幕时允许左右/上下拖动，边界内不允许拖出空白。
+            val overflowX = maxOf(0f, imageW - viewportW)
+            val overflowY = maxOf(0f, imageH - viewportH)
+            val minPanX = -overflowX / 2f
+            val maxPanX = overflowX / 2f
+            val minPanY = -overflowY / 2f
+            val maxPanY = overflowY / 2f
+
             Image(
-                bitmap = it.asImageBitmap(),
+                bitmap = bmp.asImageBitmap(),
                 contentDescription = meta.displayName,
-                modifier = Modifier.fillMaxSize(),
-                contentScale = ContentScale.Crop
+                modifier = Modifier
+                    .width(with(density) { imageW.toDp() })
+                    .height(with(density) { imageH.toDp() })
+                    .graphicsLayer {
+                        translationX = (viewportW - imageW) / 2f + pan.x
+                        translationY = (viewportH - imageH) / 2f + pan.y
+                    }
+                    .pointerInput(meta.id) {
+                        detectDragGestures { change, dragAmount ->
+                            change.consume()
+                            pan = Offset(
+                                x = (pan.x + dragAmount.x).coerceIn(minPanX, maxPanX),
+                                y = (pan.y + dragAmount.y).coerceIn(minPanY, maxPanY)
+                            )
+                        }
+                    },
+                contentScale = ContentScale.None
             )
         }
 
@@ -462,6 +499,7 @@ private fun SlideshowScreen(
     var index by remember { mutableStateOf(startIndex) }
     var playing by remember { mutableStateOf(true) }
     var showControls by remember { mutableStateOf(true) }
+    val density = LocalDensity.current
 
     val safeIndex = index.coerceIn(images.indices)
     val meta = images[safeIndex]
@@ -478,11 +516,14 @@ private fun SlideshowScreen(
         }
     }
 
-    Box(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
     ) {
+        val viewportW = with(density) { maxWidth.toPx() }
+        val viewportH = with(density) { maxHeight.toPx() }
+
         // 只在图片区域响应“显示/隐藏控制栏”，按钮区域不会被父布局抢走点击。
         Box(
             modifier = Modifier
@@ -494,12 +535,25 @@ private fun SlideshowScreen(
                 )
         )
 
-        bitmap?.let {
+        bitmap?.let { bmp ->
+            val imageW = bmp.width.toFloat()
+            val imageH = bmp.height.toFloat()
+            // 等比缩小到屏幕内，且小图不放大，保持原始清晰度。
+            val scale = minOf(1f, viewportW / imageW, viewportH / imageH)
+            val displayW = imageW * scale
+            val displayH = imageH * scale
+
             Image(
-                bitmap = it.asImageBitmap(),
+                bitmap = bmp.asImageBitmap(),
                 contentDescription = meta.displayName,
-                modifier = Modifier.fillMaxSize(),
-                contentScale = ContentScale.Crop
+                modifier = Modifier
+                    .width(with(density) { displayW.toDp() })
+                    .height(with(density) { displayH.toDp() })
+                    .graphicsLayer {
+                        translationX = (viewportW - displayW) / 2f
+                        translationY = (viewportH - displayH) / 2f
+                    },
+                contentScale = ContentScale.None
             )
         }
 

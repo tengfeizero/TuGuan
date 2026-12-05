@@ -69,6 +69,11 @@ class GalleryViewModel(app: Application) : AndroidViewModel(app) {
             onLoaded(repository.loadBitmap(id, thumbnail))
         }
 
+    fun loadOriginalBitmap(id: String, onLoaded: (Bitmap?) -> Unit) =
+        viewModelScope.launch {
+            onLoaded(repository.loadOriginalBitmap(id))
+        }
+
     fun consumeMessage() {
         _message.value = null
     }
