@@ -18,6 +18,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredHeight
+import androidx.compose.foundation.layout.requiredWidth
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -40,6 +42,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Divider
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
@@ -385,12 +388,16 @@ private fun ImageViewerScreen(
 ) {
     val meta = images[index]
     val density = LocalDensity.current
+    // 预览图（降采样，快）先显示，原图解码好后替换，避免长时间黑屏。
+    var preview by remember { mutableStateOf<Bitmap?>(null) }
     var bitmap by remember { mutableStateOf<Bitmap?>(null) }
     var pan by remember(meta.id) { mutableStateOf(Offset.Zero) }
 
     LaunchedEffect(meta.id) {
+        preview = null
         bitmap = null
         pan = Offset.Zero
+        vm.loadBitmap(meta.id, thumbnail = false) { preview = it }
         vm.loadOriginalBitmap(meta.id) { bitmap = it }
     }
 
@@ -409,6 +416,20 @@ private fun ImageViewerScreen(
                 )
         )
 
+        // 原图还没解码好时，先等比显示预览图 + 转圈，避免纯黑等待。
+        if (bitmap == null && preview != null) {
+            Image(
+                bitmap = preview!!.asImageBitmap(),
+                contentDescription = meta.displayName,
+                modifier = Modifier.fillMaxSize(),
+                contentScale = ContentScale.Fit
+            )
+            CircularProgressIndicator(
+                modifier = Modifier.align(Alignment.Center),
+                color = WeChatColors.Green
+            )
+        }
+
         bitmap?.let { bmp ->
             val imageW = bmp.width.toFloat()
             val imageH = bmp.height.toFloat()
@@ -424,8 +445,9 @@ private fun ImageViewerScreen(
                 bitmap = bmp.asImageBitmap(),
                 contentDescription = meta.displayName,
                 modifier = Modifier
-                    .width(with(density) { imageW.toDp() })
-                    .height(with(density) { imageH.toDp() })
+                    // requiredSize 让图片保持原始像素尺寸，不会被父布局约束压缩。
+                    .requiredWidth(with(density) { imageW.toDp() })
+                    .requiredHeight(with(density) { imageH.toDp() })
                     .graphicsLayer {
                         translationX = (viewportW - imageW) / 2f + pan.x
                         translationY = (viewportH - imageH) / 2f + pan.y

@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.provider.DocumentsContract
+import android.util.LruCache
 import android.provider.OpenableColumns
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -35,6 +36,14 @@ class ImageRepository(private val context: Context) {
 
     private val imageDir = File(context.filesDir, "images").apply { if (!exists()) mkdirs() }
     private val metaFile = File(context.filesDir, "metadata.json")
+
+    // 内存缓存：解密解码很贵，缩略图反复滑动和大图来回查看都走缓存。
+    // 容量取进程可用内存的 1/8，按 Bitmap 字节数计入。
+    private val bitmapCache = object : LruCache<String, Bitmap>(
+        maxOf(4 * 1024 * 1024, (Runtime.getRuntime().maxMemory() / 8).toInt())
+    ) {
+        override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
+    }
 
     suspend fun getAll(): List<ImageMeta> = withContext(Dispatchers.IO) {
         mutex.withLock { readMetaLocked().sortedByDescending { it.addedAt } }
@@ -139,15 +148,26 @@ class ImageRepository(private val context: Context) {
                 ok = true
             }
         }
-        if (ok) File(imageDir, "$id.enc").delete() else false
+        if (ok) {
+            synchronized(bitmapCache) {
+                bitmapCache.remove("thumb:$id")
+                bitmapCache.remove("fit:$id")
+                bitmapCache.remove("orig:$id")
+            }
+            File(imageDir, "$id.enc").delete()
+        } else false
     }
 
     suspend fun loadBitmap(id: String, thumbnail: Boolean): Bitmap? = withContext(Dispatchers.IO) {
+        val key = if (thumbnail) "thumb:$id" else "fit:$id"
+        synchronized(bitmapCache) { bitmapCache.get(key) }?.let { return@withContext it }
         try {
             val file = File(imageDir, "$id.enc")
             if (!file.exists()) return@withContext null
             val plain = crypto.decrypt(file.readBytes())
-            decodeSampled(plain, if (thumbnail) 240 else 2048)
+            val bitmap = decodeSampled(plain, if (thumbnail) 240 else 2048)
+            if (bitmap != null) synchronized(bitmapCache) { bitmapCache.put(key, bitmap) }
+            bitmap
         } catch (e: Exception) {
             null
         }
@@ -158,6 +178,8 @@ class ImageRepository(private val context: Context) {
      * 只有内存不足时才退回 2048 采样，避免整张图显示不出来。
      */
     suspend fun loadOriginalBitmap(id: String): Bitmap? = withContext(Dispatchers.IO) {
+        val key = "orig:$id"
+        synchronized(bitmapCache) { bitmapCache.get(key) }?.let { return@withContext it }
         val file = File(imageDir, "$id.enc")
         if (!file.exists()) return@withContext null
         val plain = try {
@@ -165,7 +187,7 @@ class ImageRepository(private val context: Context) {
         } catch (e: Exception) {
             return@withContext null
         }
-        try {
+        val bitmap = try {
             BitmapFactory.decodeByteArray(
                 plain, 0, plain.size,
                 BitmapFactory.Options().apply {
@@ -179,6 +201,8 @@ class ImageRepository(private val context: Context) {
         } catch (e: Exception) {
             null
         }
+        if (bitmap != null) synchronized(bitmapCache) { bitmapCache.put(key, bitmap) }
+        bitmap
     }
 
     private fun queryDisplayName(uri: Uri): String? {

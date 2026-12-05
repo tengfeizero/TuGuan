@@ -53,11 +53,13 @@ class CryptoManager {
     @Synchronized
     fun decrypt(data: ByteArray): ByteArray {
         require(data.size >= IV_LENGTH + TAG_LENGTH) { "密文数据不完整" }
-        val iv = data.copyOfRange(0, IV_LENGTH)
-        val encrypted = data.copyOfRange(IV_LENGTH, data.size)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_LENGTH * 8, iv))
-        return cipher.doFinal(encrypted)
+        // 直接从源数组取 IV 与密文，避免两次全量 copyOfRange 造成的内存峰值。
+        cipher.init(
+            Cipher.DECRYPT_MODE, key,
+            GCMParameterSpec(TAG_LENGTH * 8, data, 0, IV_LENGTH)
+        )
+        return cipher.doFinal(data, IV_LENGTH, data.size - IV_LENGTH)
     }
 
     private companion object {
