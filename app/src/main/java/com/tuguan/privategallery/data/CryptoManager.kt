@@ -41,7 +41,8 @@ class CryptoManager {
             .generateKey()
     }
 
-    @Synchronized
+    // 每次调用各自创建 Cipher 实例，AndroidKeystore 密钥可并发使用。
+    // 不要在这里加全局锁：大文件解密一排队，查看页打开就会多等好几秒。
     fun encrypt(plain: ByteArray): ByteArray {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, key)
@@ -50,7 +51,6 @@ class CryptoManager {
         return iv + encrypted
     }
 
-    @Synchronized
     fun decrypt(data: ByteArray): ByteArray {
         require(data.size >= IV_LENGTH + TAG_LENGTH) { "密文数据不完整" }
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")

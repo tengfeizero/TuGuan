@@ -14,9 +14,11 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 data class ImportResult(
     val imported: Int,
@@ -36,6 +38,13 @@ class ImageRepository(private val context: Context) {
 
     private val imageDir = File(context.filesDir, "images").apply { if (!exists()) mkdirs() }
     private val metaFile = File(context.filesDir, "metadata.json")
+
+    // 缩略图落盘：列表页几十行各解密一个 4MB 大文件只为画 48dp 小图，太浪费。
+    // 存的是同一套密文格式的小 JPEG，二次打开毫秒级。
+    private val thumbDir = File(context.filesDir, "thumbs").apply { if (!exists()) mkdirs() }
+
+    // 原图像素尺寸很轻，记下来，避免每次为 bounds 再解密一遍大文件。
+    private val dimCache = ConcurrentHashMap<String, Pair<Int, Int>>()
 
     // 内存缓存：解密解码很贵，缩略图反复滑动和大图来回查看都走缓存。
     // 容量取进程可用内存的 1/8，按 Bitmap 字节数计入。
@@ -154,6 +163,8 @@ class ImageRepository(private val context: Context) {
                 bitmapCache.remove("fit:$id")
                 bitmapCache.remove("orig:$id")
             }
+            dimCache.remove(id)
+            File(thumbDir, "$id.enc").delete()
             File(imageDir, "$id.enc").delete()
         } else false
     }
@@ -161,12 +172,23 @@ class ImageRepository(private val context: Context) {
     suspend fun loadBitmap(id: String, thumbnail: Boolean): Bitmap? = withContext(Dispatchers.IO) {
         val key = if (thumbnail) "thumb:$id" else "fit:$id"
         synchronized(bitmapCache) { bitmapCache.get(key) }?.let { return@withContext it }
+
+        if (thumbnail) {
+            loadThumbFromDisk(id)?.let { diskThumb ->
+                synchronized(bitmapCache) { bitmapCache.put(key, diskThumb) }
+                return@withContext diskThumb
+            }
+        }
+
         try {
             val file = File(imageDir, "$id.enc")
             if (!file.exists()) return@withContext null
             val plain = crypto.decrypt(file.readBytes())
             val bitmap = decodeSampled(plain, if (thumbnail) 240 else 2048)
-            if (bitmap != null) synchronized(bitmapCache) { bitmapCache.put(key, bitmap) }
+            if (bitmap != null) {
+                synchronized(bitmapCache) { bitmapCache.put(key, bitmap) }
+                if (thumbnail) saveThumbToDisk(id, bitmap)
+            }
             bitmap
         } catch (e: Exception) {
             null
@@ -187,6 +209,7 @@ class ImageRepository(private val context: Context) {
         } catch (e: Exception) {
             return@withContext null
         }
+        var usedFallback = false
         val bitmap = try {
             BitmapFactory.decodeByteArray(
                 plain, 0, plain.size,
@@ -197,28 +220,48 @@ class ImageRepository(private val context: Context) {
                 }
             )
         } catch (e: OutOfMemoryError) {
+            usedFallback = true
             decodeSampled(plain, 2048)
         } catch (e: Exception) {
             null
         }
-        if (bitmap != null) synchronized(bitmapCache) { bitmapCache.put(key, bitmap) }
+        if (bitmap != null) {
+            synchronized(bitmapCache) { bitmapCache.put(key, bitmap) }
+            // 只有真正 1:1 解码成功时的尺寸才可信，降采样退回的尺寸不能当原图尺寸。
+            if (!usedFallback && dimCache[id] == null) dimCache[id] = bitmap.width to bitmap.height
+        }
         bitmap
     }
 
+    /** UI 同步取缓存，打开查看页时立刻占位，不黑屏。 */
+    fun peekThumbnail(id: String): Bitmap? =
+        synchronized(bitmapCache) { bitmapCache.get("thumb:$id") }
+
+    fun peekPreview(id: String): Bitmap? =
+        synchronized(bitmapCache) { bitmapCache.get("fit:$id") }
+
+    fun peekOriginal(id: String): Bitmap? =
+        synchronized(bitmapCache) { bitmapCache.get("orig:$id") }
+
     /**
-     * 查看大图：一次解密分两段回调——先回预览图（并带上原图像素尺寸），再回原图。
-     * 避免预览与原图各自把大文件解密一遍。回调切回主线程执行。
+     * 查看大图的快路径：一次解密产出预览（并记录原图尺寸），立刻上屏。
+     * 不在这里解 1:1 全图——全图只有双指放大后才需要，由 [loadOriginalBitmap] 按需调用。
      */
     suspend fun loadForViewer(
         id: String,
-        onPreview: (Bitmap, Int, Int) -> Unit,
-        onFull: (Bitmap) -> Unit
+        onPreview: (Bitmap, Int, Int) -> Unit
     ) {
-        val cachedFull = withContext(Dispatchers.IO) {
-            synchronized(bitmapCache) { bitmapCache.get("orig:$id") }
+        // 全图已在内存：直接当预览用，放大到 1:1 也是清晰的。
+        peekOriginal(id)?.let { cachedFull ->
+            withContext(Dispatchers.Main) { onPreview(cachedFull, cachedFull.width, cachedFull.height) }
+            return
         }
-        if (cachedFull != null) {
-            onFull(cachedFull)
+
+        // 预览 + 尺寸都齐了：先上屏，再解密只为补尺寸以外的事也没必要，直接返回。
+        val cachedFit = peekPreview(id)
+        val cachedDim = dimCache[id]
+        if (cachedFit != null && cachedDim != null) {
+            withContext(Dispatchers.Main) { onPreview(cachedFit, cachedDim.first, cachedDim.second) }
             return
         }
 
@@ -231,44 +274,46 @@ class ImageRepository(private val context: Context) {
                 return@withContext null
             }
 
-            // 只解码文件头部拿原始像素尺寸，代价可忽略；缩放模型以原图尺寸为准。
+            // 只读文件头拿原始像素尺寸，代价可忽略；缩放模型以原图尺寸为准。
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeByteArray(plain, 0, plain.size, bounds)
+            val origW = bounds.outWidth
+            val origH = bounds.outHeight
+            if (origW > 0 && origH > 0) dimCache[id] = origW to origH
 
-            val preview = synchronized(bitmapCache) { bitmapCache.get("fit:$id") }
+            val preview = cachedFit
                 ?: decodeSampled(plain, 2048)?.also {
                     synchronized(bitmapCache) { bitmapCache.put("fit:$id", it) }
                 }
-            Triple(bounds.outWidth, bounds.outHeight, preview) to plain
+            Triple(origW, origH, preview)
         } ?: return
 
-        val (origW, origH, preview) = prepared.first
-        val plain = prepared.second
+        val (origW, origH, preview) = prepared
         if (preview != null && origW > 0 && origH > 0) {
             withContext(Dispatchers.Main) { onPreview(preview, origW, origH) }
         }
+    }
 
-        val full = withContext(Dispatchers.IO) {
-            try {
-                BitmapFactory.decodeByteArray(
-                    plain, 0, plain.size,
-                    BitmapFactory.Options().apply {
-                        inSampleSize = 1
-                        inScaled = false
-                        inPreferredConfig = Bitmap.Config.ARGB_8888
-                    }
-                )
-            } catch (e: OutOfMemoryError) {
-                decodeSampled(plain, 2048)
-            } catch (e: Exception) {
-                null
-            }
+    private fun saveThumbToDisk(id: String, bitmap: Bitmap) {
+        try {
+            val out = ByteArrayOutputStream()
+            bitmap.compress(Bitmap.CompressFormat.JPEG, 85, out)
+            val encrypted = crypto.encrypt(out.toByteArray())
+            File(thumbDir, "$id.enc").writeBytes(encrypted)
+        } catch (_: Exception) {
+            // 落盘失败只影响下次冷启动速度，不阻断本次显示。
         }
-        if (full != null) {
-            withContext(Dispatchers.IO) {
-                synchronized(bitmapCache) { bitmapCache.put("orig:$id", full) }
-            }
-            onFull(full)
+    }
+
+    private fun loadThumbFromDisk(id: String): Bitmap? {
+        val file = File(thumbDir, "$id.enc")
+        if (!file.exists()) return null
+        return try {
+            val plain = crypto.decrypt(file.readBytes())
+            BitmapFactory.decodeByteArray(plain, 0, plain.size)
+        } catch (_: Exception) {
+            file.delete()
+            null
         }
     }
 

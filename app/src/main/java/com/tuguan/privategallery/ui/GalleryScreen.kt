@@ -431,7 +431,7 @@ private fun ImageViewerScreen(
     val meta = images[index]
     val density = LocalDensity.current
 
-    // 图库网格的缩略图已有缓存，秒出；预览与原图由一次解密分两段送达。
+    // 图库网格的缩略图已有缓存，秒出；预览一次解密送达；1:1 全图放大后才解码。
     var thumb by remember(meta.id) { mutableStateOf<Bitmap?>(null) }
     var preview by remember(meta.id) { mutableStateOf<Bitmap?>(null) }
     var bitmap by remember(meta.id) { mutableStateOf<Bitmap?>(null) }
@@ -443,25 +443,42 @@ private fun ImageViewerScreen(
     var pan by remember(meta.id) { mutableStateOf(Offset.Zero) }
 
     LaunchedEffect(meta.id) {
-        thumb = null
+        zoom = 1f
+        pan = Offset.Zero
         preview = null
         bitmap = null
         origW = 0
         origH = 0
-        zoom = 1f
-        pan = Offset.Zero
-        vm.loadBitmap(meta.id, thumbnail = true) { thumb = it }
+        // 同步取缓存立刻画，不等解密
+        thumb = vm.peekThumbnail(meta.id)
+
+        val cachedFull = vm.peekOriginal(meta.id)
+        if (cachedFull != null) {
+            bitmap = cachedFull
+            origW = cachedFull.width
+            origH = cachedFull.height
+            return@LaunchedEffect
+        }
+
         vm.loadForViewer(
             meta.id,
             onPreview = { bmp, w, h ->
                 preview = bmp
                 if (origW == 0) { origW = w; origH = h }
-            },
-            onFull = { bmp ->
-                bitmap = bmp
-                if (origW == 0) { origW = bmp.width; origH = bmp.height }
             }
         )
+    }
+
+    // 1:1 全图只在用户放大后才解码：适配显示时 2048 预览已经比屏幕清晰。
+    LaunchedEffect(meta.id, zoom > 1.02f, origW > 0) {
+        if (zoom > 1.02f && bitmap == null && origW > 0) {
+            vm.loadOriginalBitmap(meta.id) { bmp ->
+                if (bmp != null) {
+                    bitmap = bmp
+                    if (origW == 0) { origW = bmp.width; origH = bmp.height }
+                }
+            }
+        }
     }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize().background(Color.Black)) {

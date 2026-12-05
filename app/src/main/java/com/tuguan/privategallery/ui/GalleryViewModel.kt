@@ -74,12 +74,18 @@ class GalleryViewModel(app: Application) : AndroidViewModel(app) {
             onLoaded(repository.loadOriginalBitmap(id))
         }
 
+    /** 同步取缓存，打开查看页时立刻占位。 */
+    fun peekThumbnail(id: String): Bitmap? = repository.peekThumbnail(id)
+
+    fun peekPreview(id: String): Bitmap? = repository.peekPreview(id)
+
+    fun peekOriginal(id: String): Bitmap? = repository.peekOriginal(id)
+
     fun loadForViewer(
         id: String,
-        onPreview: (Bitmap, Int, Int) -> Unit,
-        onFull: (Bitmap) -> Unit
+        onPreview: (Bitmap, Int, Int) -> Unit
     ) = viewModelScope.launch {
-        repository.loadForViewer(id, onPreview, onFull)
+        repository.loadForViewer(id, onPreview)
     }
 
     fun consumeMessage() {
