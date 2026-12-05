@@ -1,9 +1,9 @@
 package com.tuguan.privategallery.ui.theme
 
 import android.app.Activity
-import android.os.Build
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
@@ -11,10 +11,13 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 
 /**
- * 微信风格的基础色板。强制使用固定配色，不跟随系统动态色，保证各机型观感一致。
+ * 微信风格的基础色板。固定配色、不跟随动态取色，保证各机型观感一致。
  */
 object WeChatColors {
     val Green = Color(0xFF07C160)
@@ -23,7 +26,7 @@ object WeChatColors {
     val Background = Color(0xFFEDEDED)
     val Surface = Color(0xFFFFFFFF)
     val TextPrimary = Color(0xFF191919)
-    val TextSecondary = Color(0xFF7F7F7F)
+    val TextSecondary = Color(0xFF888888)
     val Divider = Color(0xFFE5E5E5)
     val Red = Color(0xFFFA5151)
     val Link = Color(0xFF576B95)
@@ -34,6 +37,26 @@ object WeChatColors {
     val DarkTextSecondary = Color(0xFF999999)
     val DarkDivider = Color(0xFF333333)
 }
+
+/**
+ * 统一字阶：5 档覆盖全部界面，层级靠 尺寸+字重+颜色 组合，不堆样式。
+ */
+val TuGuanTypography = Typography(
+    // 顶栏/页面标题
+    titleLarge = TextStyle(fontSize = 18.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 0.sp),
+    // 弹窗标题、区块标题
+    titleMedium = TextStyle(fontSize = 16.sp, fontWeight = FontWeight.Medium),
+    // 列表主文字
+    bodyLarge = TextStyle(fontSize = 15.sp, lineHeight = 21.sp),
+    // 正文、输入框
+    bodyMedium = TextStyle(fontSize = 14.sp, lineHeight = 20.sp),
+    // 次要说明、元信息
+    bodySmall = TextStyle(fontSize = 12.sp, lineHeight = 16.sp),
+    // 按钮
+    labelLarge = TextStyle(fontSize = 15.sp, fontWeight = FontWeight.Medium),
+    // 小标签
+    labelSmall = TextStyle(fontSize = 11.sp, fontWeight = FontWeight.Medium)
+)
 
 private val LightColors = lightColorScheme(
     primary = WeChatColors.Green,
@@ -76,7 +99,6 @@ fun TuGuanTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
     content: @Composable () -> Unit
 ) {
-    // 微信的视觉在各机型上高度一致，因此不使用 Android 12+ 动态取色。
     val colorScheme = if (darkTheme) DarkColors else LightColors
 
     val view = LocalView.current
@@ -90,6 +112,7 @@ fun TuGuanTheme(
 
     MaterialTheme(
         colorScheme = colorScheme,
+        typography = TuGuanTypography,
         content = content
     )
 }

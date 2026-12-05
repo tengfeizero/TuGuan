@@ -32,20 +32,23 @@ import androidx.compose.material.icons.filled.ArrowForward
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Pause
-import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Slideshow
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Divider
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ExtendedFloatingActionButton
+import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -55,6 +58,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
+import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -80,6 +84,9 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.tuguan.privategallery.data.ImageMeta
 import com.tuguan.privategallery.ui.theme.WeChatColors
 import kotlinx.coroutines.delay
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -131,39 +138,41 @@ fun GalleryScreen(
                     navigationIconContentColor = WeChatColors.TextPrimary
                 ),
                 actions = {
-                    IconButton(onClick = onOpenSecuritySettings) {
-                        Icon(Icons.Filled.Settings, contentDescription = "安全设置")
-                    }
-                    IconButton(onClick = onLock) {
-                        Icon(Icons.Filled.Lock, contentDescription = "立即锁定")
-                    }
                     if (images.isNotEmpty()) {
                         IconButton(onClick = { slideshowStart = 0 }) {
-                            Icon(Icons.Filled.Slideshow, contentDescription = "幻灯片播放")
+                            Icon(Icons.Filled.Slideshow, contentDescription = "幻灯片", modifier = Modifier.size(22.dp))
                         }
+                    }
+                    IconButton(onClick = onLock) {
+                        Icon(Icons.Filled.Lock, contentDescription = "锁定", modifier = Modifier.size(22.dp))
+                    }
+                    IconButton(onClick = onOpenSecuritySettings) {
+                        Icon(Icons.Filled.Settings, contentDescription = "设置", modifier = Modifier.size(22.dp))
                     }
                 }
             )
         },
         floatingActionButton = {
-            ExtendedFloatingActionButton(
+            FloatingActionButton(
                 onClick = { importLauncher.launch(arrayOf("image/*")) },
-                icon = { Icon(Icons.Filled.Add, contentDescription = null) },
-                text = { Text("导入图片") },
                 containerColor = WeChatColors.Green,
                 contentColor = Color.White
-            )
+            ) {
+                Icon(Icons.Filled.Add, contentDescription = "导入图片")
+            }
         },
         snackbarHost = { SnackbarHost(snackbarHostState) }
     ) { padding ->
         if (images.isEmpty()) {
-            EmptyState(modifier = Modifier.padding(padding))
+            EmptyState(
+                modifier = Modifier.padding(padding),
+                onImport = { importLauncher.launch(arrayOf("image/*")) }
+            )
         } else {
             LazyColumn(
                 modifier = Modifier
                     .padding(padding)
                     .fillMaxSize()
-                    .background(WeChatColors.Background)
             ) {
                 items(images, key = { it.id }) { meta ->
                     ImageListItem(
@@ -173,6 +182,10 @@ fun GalleryScreen(
                         onRename = {
                             renameTarget = meta
                             renameText = meta.displayName
+                        },
+                        onExport = {
+                            pendingExport = meta
+                            exportLauncher.launch(suggestedName(meta))
                         },
                         onDelete = { deleteTarget = meta }
                     )
@@ -210,13 +223,20 @@ fun GalleryScreen(
     renameTarget?.let { target ->
         AlertDialog(
             onDismissRequest = { renameTarget = null },
-            title = { Text("重命名") },
+            containerColor = WeChatColors.Surface,
+            title = { Text("重命名", style = MaterialTheme.typography.titleMedium) },
             text = {
                 TextField(
                     value = renameText,
                     onValueChange = { renameText = it },
                     singleLine = true,
-                    label = { Text("显示名称") }
+                    placeholder = { Text("名称") },
+                    colors = TextFieldDefaults.colors(
+                        focusedContainerColor = WeChatColors.Surface,
+                        unfocusedContainerColor = WeChatColors.Surface,
+                        focusedIndicatorColor = WeChatColors.Green,
+                        unfocusedIndicatorColor = WeChatColors.Divider
+                    )
                 )
             },
             confirmButton = {
@@ -224,15 +244,13 @@ fun GalleryScreen(
                     onClick = {
                         vm.rename(target.id, renameText)
                         renameTarget = null
-                    },
-                    colors = ButtonDefaults.textButtonColors(contentColor = WeChatColors.Green)
-                ) { Text("保存") }
+                    }
+                ) { Text("保存", color = WeChatColors.Green) }
             },
             dismissButton = {
-                TextButton(
-                    onClick = { renameTarget = null },
-                    colors = ButtonDefaults.textButtonColors(contentColor = WeChatColors.TextSecondary)
-                ) { Text("取消") }
+                TextButton(onClick = { renameTarget = null }) {
+                    Text("取消", color = WeChatColors.TextSecondary)
+                }
             }
         )
     }
@@ -240,8 +258,9 @@ fun GalleryScreen(
     deleteTarget?.let { target ->
         AlertDialog(
             onDismissRequest = { deleteTarget = null },
-            title = { Text("删除图片") },
-            text = { Text("确定要从「图管」中删除「${target.displayName}」吗？此操作不可恢复。") },
+            containerColor = WeChatColors.Surface,
+            title = { Text("删除", style = MaterialTheme.typography.titleMedium) },
+            text = { Text("删除后无法恢复", style = MaterialTheme.typography.bodyMedium) },
             confirmButton = {
                 TextButton(
                     onClick = {
@@ -250,22 +269,20 @@ fun GalleryScreen(
                             selectedIndex = -1
                         }
                         deleteTarget = null
-                    },
-                    colors = ButtonDefaults.textButtonColors(contentColor = WeChatColors.Red)
-                ) { Text("删除") }
+                    }
+                ) { Text("删除", color = WeChatColors.Red) }
             },
             dismissButton = {
-                TextButton(
-                    onClick = { deleteTarget = null },
-                    colors = ButtonDefaults.textButtonColors(contentColor = WeChatColors.TextSecondary)
-                ) { Text("取消") }
+                TextButton(onClick = { deleteTarget = null }) {
+                    Text("取消", color = WeChatColors.TextSecondary)
+                }
             }
         )
     }
 }
 
 @Composable
-private fun EmptyState(modifier: Modifier = Modifier) {
+private fun EmptyState(modifier: Modifier = Modifier, onImport: () -> Unit) {
     Column(
         modifier = modifier.fillMaxSize(),
         verticalArrangement = Arrangement.Center,
@@ -274,22 +291,21 @@ private fun EmptyState(modifier: Modifier = Modifier) {
         Icon(
             Icons.Filled.Image,
             contentDescription = null,
-            modifier = Modifier.height(64.dp),
-            tint = MaterialTheme.colorScheme.primary
+            modifier = Modifier.size(48.dp),
+            tint = WeChatColors.TextSecondary.copy(alpha = 0.5f)
         )
         Spacer(Modifier.height(16.dp))
-        Text("还没有私密图片", style = MaterialTheme.typography.titleMedium)
-        Spacer(Modifier.height(8.dp))
-        Text(
-            "点击右下角「导入图片」，导入后原文件会被清理，其他应用和相册就读不到了。",
-            style = MaterialTheme.typography.bodyMedium,
-            modifier = Modifier.padding(horizontal = 32.dp)
-        )
+        Text("还没有图片", style = MaterialTheme.typography.bodyLarge, color = WeChatColors.TextSecondary)
+        Spacer(Modifier.height(20.dp))
+        Button(
+            onClick = onImport,
+            colors = ButtonDefaults.buttonColors(containerColor = WeChatColors.Green)
+        ) { Text("导入图片") }
     }
 }
 
 /**
- * 微信聊天列表风格的单行条目：左侧缩略图、中间名称、右侧轻量操作。
+ * 微信列表行：缩略图 + 名称/元信息，行内操作收进「更多」菜单。
  */
 @Composable
 private fun ImageListItem(
@@ -297,6 +313,7 @@ private fun ImageListItem(
     vm: GalleryViewModel,
     onClick: () -> Unit,
     onRename: () -> Unit,
+    onExport: () -> Unit,
     onDelete: () -> Unit
 ) {
     var bitmap by remember { mutableStateOf<Bitmap?>(null) }
@@ -305,19 +322,21 @@ private fun ImageListItem(
         vm.loadBitmap(meta.id, thumbnail = true) { bitmap = it }
     }
 
+    var menuOpen by remember { mutableStateOf(false) }
+
     Column {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(WeChatColors.Surface)
                 .clickable(onClick = onClick)
-                .padding(horizontal = 14.dp, vertical = 10.dp),
+                .padding(horizontal = 16.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Box(
                 modifier = Modifier
-                    .size(56.dp)
-                    .clip(RoundedCornerShape(6.dp))
+                    .size(48.dp)
+                    .clip(RoundedCornerShape(4.dp))
                     .background(MaterialTheme.colorScheme.surfaceVariant),
                 contentAlignment = Alignment.Center
             ) {
@@ -331,7 +350,8 @@ private fun ImageListItem(
                 } ?: Icon(
                     Icons.Filled.Image,
                     contentDescription = null,
-                    tint = WeChatColors.TextSecondary
+                    tint = WeChatColors.TextSecondary.copy(alpha = 0.5f),
+                    modifier = Modifier.size(20.dp)
                 )
             }
 
@@ -345,35 +365,57 @@ private fun ImageListItem(
                     overflow = TextOverflow.Ellipsis,
                     style = MaterialTheme.typography.bodyLarge
                 )
-                Spacer(Modifier.height(4.dp))
+                Spacer(Modifier.height(2.dp))
                 Text(
-                    text = "点击查看详情",
+                    text = metaInfo(meta),
                     color = WeChatColors.TextSecondary,
                     style = MaterialTheme.typography.bodySmall
                 )
             }
 
-            IconButton(onClick = onRename) {
-                Icon(
-                    Icons.Filled.Edit,
-                    contentDescription = "重命名",
-                    tint = WeChatColors.TextSecondary
-                )
-            }
-            IconButton(onClick = onDelete) {
-                Icon(
-                    Icons.Filled.Delete,
-                    contentDescription = "删除",
-                    tint = WeChatColors.TextSecondary
-                )
+            Box {
+                IconButton(onClick = { menuOpen = true }, modifier = Modifier.size(36.dp)) {
+                    Icon(
+                        Icons.Filled.MoreVert,
+                        contentDescription = "更多",
+                        tint = WeChatColors.TextSecondary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                    DropdownMenuItem(
+                        text = { Text("重命名") },
+                        leadingIcon = { Icon(Icons.Filled.Edit, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                        onClick = { menuOpen = false; onRename() }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("导出") },
+                        leadingIcon = { Icon(Icons.Filled.FileDownload, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                        onClick = { menuOpen = false; onExport() }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("删除", color = WeChatColors.Red) },
+                        leadingIcon = {
+                            Icon(Icons.Filled.Delete, contentDescription = null, tint = WeChatColors.Red, modifier = Modifier.size(18.dp))
+                        },
+                        onClick = { menuOpen = false; onDelete() }
+                    )
+                }
             }
         }
         Divider(
             color = WeChatColors.Divider,
             thickness = 0.5.dp,
-            modifier = Modifier.padding(start = 82.dp)
+            modifier = Modifier.padding(start = 76.dp)
         )
     }
+}
+
+private fun metaInfo(meta: ImageMeta): String {
+    val date = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(meta.addedAt))
+    val kb = meta.size / 1024.0
+    val size = if (kb >= 1024) "%.1fM".format(kb / 1024) else "%.0fK".format(kb)
+    return "$size · $date"
 }
 
 @Composable
@@ -393,13 +435,11 @@ private fun ImageViewerScreen(
     var thumb by remember(meta.id) { mutableStateOf<Bitmap?>(null) }
     var preview by remember(meta.id) { mutableStateOf<Bitmap?>(null) }
     var bitmap by remember(meta.id) { mutableStateOf<Bitmap?>(null) }
-    // 原图像素尺寸（来自文件头），缩放模型始终以它为准。
     var origW by remember(meta.id) { mutableStateOf(0) }
     var origH by remember(meta.id) { mutableStateOf(0) }
 
     // zoom 为相对“初始全图”的倍数：1 = 全图恰好放进屏幕；上限 = 原图 1:1。
     var zoom by remember(meta.id) { mutableStateOf(1f) }
-    // pan 相对屏幕中心的偏移（像素）。
     var pan by remember(meta.id) { mutableStateOf(Offset.Zero) }
 
     LaunchedEffect(meta.id) {
@@ -428,7 +468,7 @@ private fun ImageViewerScreen(
         val viewportW = with(density) { maxWidth.toPx() }
         val viewportH = with(density) { maxHeight.toPx() }
 
-        // 吞掉图片区域的点击，避免穿透到底层图库卡片，误触重命名/删除按钮。
+        // 吞掉图片区域的点击，避免穿透到底层列表。
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -439,7 +479,6 @@ private fun ImageViewerScreen(
                 )
         )
 
-        // 原图尺寸还没解析好时，先等比显示缩略图占位 + 转圈，秒开不黑屏。
         if (origW <= 0) {
             thumb?.let {
                 Image(
@@ -459,7 +498,6 @@ private fun ImageViewerScreen(
         if (shown != null && origW > 0 && origH > 0) {
             val imageW = origW.toFloat()
             val imageH = origH.toFloat()
-            // 初始：整图等比放进屏幕且不放大超过原图；最大缩放到原图 1:1；缩回初始为止。
             val fitScale = minOf(1f, viewportW / imageW, viewportH / imageH)
             val minZoom = 1f
             val maxZoom = 1f / fitScale
@@ -470,7 +508,6 @@ private fun ImageViewerScreen(
                 bitmap = shown.asImageBitmap(),
                 contentDescription = meta.displayName,
                 modifier = Modifier
-                    // 布局尺寸 = 原图像素，缩放交给 graphicsLayer，拖动手感更跟手。
                     .requiredWidth(with(density) { imageW.toDp() })
                     .requiredHeight(with(density) { imageH.toDp() })
                     .graphicsLayer {
@@ -479,12 +516,10 @@ private fun ImageViewerScreen(
                         translationX = (viewportW - imageW) / 2f + pan.x
                         translationY = (viewportH - imageH) / 2f + pan.y
                     },
-                // 预览图是降采样的，要铺满“原图像素”布局框；框与图同宽高比，等比无拉伸。
                 contentScale = ContentScale.FillBounds
             )
         }
 
-        // 手势层：双指缩放（原图 1:1 ↔ 初始全图）、单指/双指拖动查看，坐标就是屏幕坐标。
         if (origW > 0 && origH > 0) {
             val imageW = origW.toFloat()
             val imageH = origH.toFloat()
@@ -500,7 +535,6 @@ private fun ImageViewerScreen(
                             val newZoom = (oldZoom * zoomChange).coerceIn(minZoom, maxZoom)
                             val ratio = newZoom / oldZoom
 
-                            // 以双指中心为锚点缩放，再叠加位移。
                             val centerX = viewportW / 2f + pan.x
                             val centerY = viewportH / 2f + pan.y
                             var newPanX = centroid.x - (centroid.x - centerX) * ratio -
@@ -508,7 +542,6 @@ private fun ImageViewerScreen(
                             var newPanY = centroid.y - (centroid.y - centerY) * ratio -
                                 viewportH / 2f + panChange.y
 
-                            // 图片大出屏幕多少，就允许拖动多少；小图不许拖出空白。
                             val dispW = imageW * fitScale * newZoom
                             val dispH = imageH * fitScale * newZoom
                             val halfX = maxOf(0f, (dispW - viewportW) / 2f)
@@ -527,16 +560,17 @@ private fun ImageViewerScreen(
             modifier = Modifier
                 .align(Alignment.TopStart)
                 .fillMaxWidth()
-                .background(Color.Black.copy(alpha = 0.45f))
-                .padding(8.dp),
+                .background(Color.Black.copy(alpha = 0.4f))
+                .padding(horizontal = 4.dp, vertical = 2.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             IconButton(onClick = onClose) {
-                Icon(Icons.Filled.ArrowBack, contentDescription = "返回", tint = Color.White)
+                Icon(Icons.Filled.ArrowBack, contentDescription = "返回", tint = Color.White, modifier = Modifier.size(22.dp))
             }
             Text(
                 text = "${index + 1}/${images.size}  ${meta.displayName}",
                 color = Color.White,
+                style = MaterialTheme.typography.bodyMedium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
@@ -547,8 +581,8 @@ private fun ImageViewerScreen(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
-                .background(Color.Black.copy(alpha = 0.45f))
-                .padding(horizontal = 12.dp, vertical = 10.dp),
+                .background(Color.Black.copy(alpha = 0.4f))
+                .padding(vertical = 4.dp),
             horizontalArrangement = Arrangement.SpaceEvenly,
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -556,15 +590,27 @@ private fun ImageViewerScreen(
                 onClick = { if (index > 0) onIndexChange(index - 1) },
                 enabled = index > 0
             ) {
-                Icon(Icons.Filled.ArrowBack, contentDescription = "上一张", tint = Color.White)
+                Icon(
+                    Icons.Filled.ArrowBack, contentDescription = "上一张",
+                    tint = if (index > 0) Color.White else Color.White.copy(alpha = 0.3f),
+                    modifier = Modifier.size(22.dp)
+                )
             }
-            Button(onClick = onSlideshow) { Text("幻灯片") }
-            Button(onClick = { onExport(meta) }) { Text("导出") }
+            IconButton(onClick = onSlideshow) {
+                Icon(Icons.Filled.Slideshow, contentDescription = "幻灯片", tint = Color.White, modifier = Modifier.size(22.dp))
+            }
+            IconButton(onClick = { onExport(meta) }) {
+                Icon(Icons.Filled.FileDownload, contentDescription = "导出", tint = Color.White, modifier = Modifier.size(22.dp))
+            }
             IconButton(
                 onClick = { if (index < images.lastIndex) onIndexChange(index + 1) },
                 enabled = index < images.lastIndex
             ) {
-                Icon(Icons.Filled.ArrowForward, contentDescription = "下一张", tint = Color.White)
+                Icon(
+                    Icons.Filled.ArrowForward, contentDescription = "下一张",
+                    tint = if (index < images.lastIndex) Color.White else Color.White.copy(alpha = 0.3f),
+                    modifier = Modifier.size(22.dp)
+                )
             }
         }
     }
@@ -595,7 +641,6 @@ private fun SlideshowScreen(
             if (index < images.lastIndex) {
                 index = index + 1
             } else {
-                // 播到最后一张就停，不再循环。
                 playing = false
                 showControls = true
             }
@@ -603,7 +648,6 @@ private fun SlideshowScreen(
     }
 
     Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
-        // 只在图片区域响应“显示/隐藏控制栏”，按钮区域不会被父布局抢走点击。
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -614,7 +658,6 @@ private fun SlideshowScreen(
                 )
         )
 
-        // Fit：等比缩放直到宽或高触到屏幕边界，尽可能大又不越界。
         bitmap?.let { bmp ->
             Image(
                 bitmap = bmp.asImageBitmap(),
@@ -629,16 +672,17 @@ private fun SlideshowScreen(
                 modifier = Modifier
                     .align(Alignment.TopStart)
                     .fillMaxWidth()
-                    .background(Color.Black.copy(alpha = 0.45f))
-                    .padding(8.dp),
+                    .background(Color.Black.copy(alpha = 0.4f))
+                    .padding(horizontal = 4.dp, vertical = 2.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 IconButton(onClick = onExit) {
-                    Icon(Icons.Filled.Close, contentDescription = "退出幻灯片", tint = Color.White)
+                    Icon(Icons.Filled.Close, contentDescription = "退出", tint = Color.White, modifier = Modifier.size(22.dp))
                 }
                 Text(
                     text = "${safeIndex + 1}/${images.size}  ${meta.displayName}",
                     color = Color.White,
+                    style = MaterialTheme.typography.bodyMedium,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f)
@@ -649,24 +693,24 @@ private fun SlideshowScreen(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
-                    .background(Color.Black.copy(alpha = 0.45f))
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                    .background(Color.Black.copy(alpha = 0.4f))
+                    .padding(vertical = 4.dp),
                 horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 IconButton(onClick = { index = (index - 1 + images.size) % images.size }) {
-                    Icon(Icons.Filled.ArrowBack, contentDescription = "上一张", tint = Color.White)
+                    Icon(Icons.Filled.ArrowBack, contentDescription = "上一张", tint = Color.White, modifier = Modifier.size(22.dp))
                 }
-                Button(onClick = { playing = !playing }) {
+                IconButton(onClick = { playing = !playing }) {
                     Icon(
                         if (playing) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                        contentDescription = null
+                        contentDescription = if (playing) "暂停" else "播放",
+                        tint = Color.White,
+                        modifier = Modifier.size(26.dp)
                     )
-                    Spacer(Modifier.width(6.dp))
-                    Text(if (playing) "暂停" else "播放")
                 }
                 IconButton(onClick = { index = (index + 1) % images.size }) {
-                    Icon(Icons.Filled.ArrowForward, contentDescription = "下一张", tint = Color.White)
+                    Icon(Icons.Filled.ArrowForward, contentDescription = "下一张", tint = Color.White, modifier = Modifier.size(22.dp))
                 }
             }
         }
