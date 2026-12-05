@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -35,7 +36,9 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Slideshow
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
+import androidx.compose.material3.Divider
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.Icon
@@ -48,6 +51,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -65,6 +69,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.tuguan.privategallery.data.ImageMeta
+import com.tuguan.privategallery.ui.theme.WeChatColors
 import kotlinx.coroutines.delay
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -106,9 +111,16 @@ fun GalleryScreen(
     }
 
     Scaffold(
+        containerColor = WeChatColors.Background,
         topBar = {
             TopAppBar(
                 title = { Text("图管") },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = WeChatColors.Background,
+                    titleContentColor = WeChatColors.TextPrimary,
+                    actionIconContentColor = WeChatColors.TextPrimary,
+                    navigationIconContentColor = WeChatColors.TextPrimary
+                ),
                 actions = {
                     IconButton(onClick = onOpenSecuritySettings) {
                         Icon(Icons.Filled.Settings, contentDescription = "安全设置")
@@ -128,7 +140,9 @@ fun GalleryScreen(
             ExtendedFloatingActionButton(
                 onClick = { importLauncher.launch(arrayOf("image/*")) },
                 icon = { Icon(Icons.Filled.Add, contentDescription = null) },
-                text = { Text("导入图片") }
+                text = { Text("导入图片") },
+                containerColor = WeChatColors.Green,
+                contentColor = Color.White
             )
         },
         snackbarHost = { SnackbarHost(snackbarHostState) }
@@ -137,26 +151,22 @@ fun GalleryScreen(
             EmptyState(modifier = Modifier.padding(padding))
         } else {
             LazyColumn(
-                modifier = Modifier.padding(padding),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
+                modifier = Modifier
+                    .padding(padding)
+                    .fillMaxSize()
+                    .background(WeChatColors.Background)
             ) {
-                items(images.chunked(2)) { row ->
-                    Row(modifier = Modifier.padding(horizontal = 8.dp)) {
-                        row.forEach { meta ->
-                            ImageCard(
-                                modifier = Modifier.weight(1f),
-                                meta = meta,
-                                vm = vm,
-                                onClick = { selectedIndex = images.indexOf(meta) },
-                                onRename = {
-                                    renameTarget = meta
-                                    renameText = meta.displayName
-                                },
-                                onDelete = { deleteTarget = meta }
-                            )
-                        }
-                        if (row.size == 1) Spacer(modifier = Modifier.weight(1f))
-                    }
+                items(images, key = { it.id }) { meta ->
+                    ImageListItem(
+                        meta = meta,
+                        vm = vm,
+                        onClick = { selectedIndex = images.indexOf(meta) },
+                        onRename = {
+                            renameTarget = meta
+                            renameText = meta.displayName
+                        },
+                        onDelete = { deleteTarget = meta }
+                    )
                 }
             }
         }
@@ -201,13 +211,19 @@ fun GalleryScreen(
                 )
             },
             confirmButton = {
-                TextButton(onClick = {
-                    vm.rename(target.id, renameText)
-                    renameTarget = null
-                }) { Text("保存") }
+                TextButton(
+                    onClick = {
+                        vm.rename(target.id, renameText)
+                        renameTarget = null
+                    },
+                    colors = ButtonDefaults.textButtonColors(contentColor = WeChatColors.Green)
+                ) { Text("保存") }
             },
             dismissButton = {
-                TextButton(onClick = { renameTarget = null }) { Text("取消") }
+                TextButton(
+                    onClick = { renameTarget = null },
+                    colors = ButtonDefaults.textButtonColors(contentColor = WeChatColors.TextSecondary)
+                ) { Text("取消") }
             }
         )
     }
@@ -218,16 +234,22 @@ fun GalleryScreen(
             title = { Text("删除图片") },
             text = { Text("确定要从「图管」中删除「${target.displayName}」吗？此操作不可恢复。") },
             confirmButton = {
-                TextButton(onClick = {
-                    vm.delete(target.id)
-                    if (selectedIndex >= 0 && images.getOrNull(selectedIndex)?.id == target.id) {
-                        selectedIndex = -1
-                    }
-                    deleteTarget = null
-                }) { Text("删除") }
+                TextButton(
+                    onClick = {
+                        vm.delete(target.id)
+                        if (selectedIndex >= 0 && images.getOrNull(selectedIndex)?.id == target.id) {
+                            selectedIndex = -1
+                        }
+                        deleteTarget = null
+                    },
+                    colors = ButtonDefaults.textButtonColors(contentColor = WeChatColors.Red)
+                ) { Text("删除") }
             },
             dismissButton = {
-                TextButton(onClick = { deleteTarget = null }) { Text("取消") }
+                TextButton(
+                    onClick = { deleteTarget = null },
+                    colors = ButtonDefaults.textButtonColors(contentColor = WeChatColors.TextSecondary)
+                ) { Text("取消") }
             }
         )
     }
@@ -257,9 +279,11 @@ private fun EmptyState(modifier: Modifier = Modifier) {
     }
 }
 
+/**
+ * 微信聊天列表风格的单行条目：左侧缩略图、中间名称、右侧轻量操作。
+ */
 @Composable
-private fun ImageCard(
-    modifier: Modifier = Modifier,
+private fun ImageListItem(
     meta: ImageMeta,
     vm: GalleryViewModel,
     onClick: () -> Unit,
@@ -268,20 +292,23 @@ private fun ImageCard(
 ) {
     var bitmap by remember { mutableStateOf<Bitmap?>(null) }
     LaunchedEffect(meta.id) {
+        bitmap = null
         vm.loadBitmap(meta.id, thumbnail = true) { bitmap = it }
     }
 
-    Card(
-        modifier = modifier
-            .padding(4.dp)
-            .clickable(onClick = onClick)
-    ) {
-        Column {
+    Column {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(WeChatColors.Surface)
+                .clickable(onClick = onClick)
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
             Box(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .height(120.dp)
-                    .clip(RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp))
+                    .size(56.dp)
+                    .clip(RoundedCornerShape(6.dp))
                     .background(MaterialTheme.colorScheme.surfaceVariant),
                 contentAlignment = Alignment.Center
             ) {
@@ -292,24 +319,51 @@ private fun ImageCard(
                         modifier = Modifier.fillMaxSize(),
                         contentScale = ContentScale.Crop
                     )
-                } ?: Icon(Icons.Filled.Image, contentDescription = null)
+                } ?: Icon(
+                    Icons.Filled.Image,
+                    contentDescription = null,
+                    tint = WeChatColors.TextSecondary
+                )
             }
-            Text(
-                text = meta.displayName,
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                style = MaterialTheme.typography.bodyMedium
-            )
-            Row {
-                IconButton(onClick = onRename) {
-                    Icon(Icons.Filled.Edit, contentDescription = "重命名")
-                }
-                IconButton(onClick = onDelete) {
-                    Icon(Icons.Filled.Delete, contentDescription = "删除")
-                }
+
+            Spacer(Modifier.width(12.dp))
+
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = meta.displayName,
+                    color = WeChatColors.TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.bodyLarge
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = "点击查看详情",
+                    color = WeChatColors.TextSecondary,
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
+
+            IconButton(onClick = onRename) {
+                Icon(
+                    Icons.Filled.Edit,
+                    contentDescription = "重命名",
+                    tint = WeChatColors.TextSecondary
+                )
+            }
+            IconButton(onClick = onDelete) {
+                Icon(
+                    Icons.Filled.Delete,
+                    contentDescription = "删除",
+                    tint = WeChatColors.TextSecondary
+                )
             }
         }
+        Divider(
+            color = WeChatColors.Divider,
+            thickness = 0.5.dp,
+            modifier = Modifier.padding(start = 82.dp)
+        )
     }
 }
 

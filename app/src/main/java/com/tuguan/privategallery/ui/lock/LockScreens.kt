@@ -32,6 +32,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -45,6 +46,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
+import com.tuguan.privategallery.ui.theme.WeChatColors
 
 private fun biometricAvailable(context: android.content.Context): Boolean =
     BiometricManager.from(context)
@@ -74,7 +76,15 @@ fun SetupLockScreen(lockManager: AppLockManager, onDone: () -> Unit) {
     var patternClear by remember { mutableStateOf(0) }
     var patternError by remember { mutableStateOf<String?>(null) }
 
-    Scaffold(topBar = { TopAppBar(title = { Text("设置图管密码") }) }) { padding ->
+    Scaffold(topBar = {
+        TopAppBar(
+            title = { Text("设置图管密码") },
+            colors = TopAppBarDefaults.topAppBarColors(
+                containerColor = WeChatColors.Background,
+                titleContentColor = WeChatColors.TextPrimary
+            )
+        )
+    }) { padding ->
         Column(
             modifier = Modifier
                 .padding(padding)
@@ -291,7 +301,15 @@ fun UnlockScreen(lockManager: AppLockManager, onSuccess: () -> Unit) {
         prompt.authenticate(info)
     }
 
-    Scaffold(topBar = { TopAppBar(title = { Text("图管已锁定") }) }) { padding ->
+    Scaffold(topBar = {
+        TopAppBar(
+            title = { Text("图管已锁定") },
+            colors = TopAppBarDefaults.topAppBarColors(
+                containerColor = WeChatColors.Background,
+                titleContentColor = WeChatColors.TextPrimary
+            )
+        )
+    }) { padding ->
         Column(
             modifier = Modifier
                 .padding(padding)
@@ -393,9 +411,18 @@ fun SecuritySettingsScreen(
                 title = { Text("安全设置") },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
-                        Icon(Icons.Filled.ArrowBack, contentDescription = "返回")
+                        Icon(
+                            Icons.Filled.ArrowBack,
+                            contentDescription = "返回",
+                            tint = WeChatColors.TextPrimary
+                        )
                     }
-                }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = WeChatColors.Background,
+                    titleContentColor = WeChatColors.TextPrimary,
+                    navigationIconContentColor = WeChatColors.TextPrimary
+                )
             )
         }
     ) { padding ->
