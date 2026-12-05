@@ -522,7 +522,6 @@ private fun SlideshowScreen(
     var index by remember { mutableStateOf(startIndex) }
     var playing by remember { mutableStateOf(true) }
     var showControls by remember { mutableStateOf(true) }
-    val density = LocalDensity.current
 
     val safeIndex = index.coerceIn(images.indices)
     val meta = images[safeIndex]
@@ -539,14 +538,7 @@ private fun SlideshowScreen(
         }
     }
 
-    BoxWithConstraints(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color.Black)
-    ) {
-        val viewportW = with(density) { maxWidth.toPx() }
-        val viewportH = with(density) { maxHeight.toPx() }
-
+    Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
         // 只在图片区域响应“显示/隐藏控制栏”，按钮区域不会被父布局抢走点击。
         Box(
             modifier = Modifier
@@ -558,25 +550,13 @@ private fun SlideshowScreen(
                 )
         )
 
+        // Fit：等比缩放直到宽或高触到屏幕边界，尽可能大又不越界。
         bitmap?.let { bmp ->
-            val imageW = bmp.width.toFloat()
-            val imageH = bmp.height.toFloat()
-            // 等比缩小到屏幕内，且小图不放大，保持原始清晰度。
-            val scale = minOf(1f, viewportW / imageW, viewportH / imageH)
-            val displayW = imageW * scale
-            val displayH = imageH * scale
-
             Image(
                 bitmap = bmp.asImageBitmap(),
                 contentDescription = meta.displayName,
-                modifier = Modifier
-                    .width(with(density) { displayW.toDp() })
-                    .height(with(density) { displayH.toDp() })
-                    .graphicsLayer {
-                        translationX = (viewportW - displayW) / 2f
-                        translationY = (viewportH - displayH) / 2f
-                    },
-                contentScale = ContentScale.None
+                modifier = Modifier.fillMaxSize(),
+                contentScale = ContentScale.Fit
             )
         }
 
