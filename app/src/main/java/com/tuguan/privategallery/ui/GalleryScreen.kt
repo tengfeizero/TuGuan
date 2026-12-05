@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -97,6 +98,7 @@ fun GalleryScreen(
 ) {
     val images by vm.images.collectAsState()
     val message by vm.message.collectAsState()
+    val importing by vm.importing.collectAsState()
 
     val importLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments()
@@ -163,32 +165,38 @@ fun GalleryScreen(
         },
         snackbarHost = { SnackbarHost(snackbarHostState) }
     ) { padding ->
-        if (images.isEmpty()) {
+        if (images.isEmpty() && importing == null) {
             EmptyState(
                 modifier = Modifier.padding(padding),
                 onImport = { importLauncher.launch(arrayOf("image/*")) }
             )
         } else {
-            LazyColumn(
+            Column(
                 modifier = Modifier
                     .padding(padding)
                     .fillMaxSize()
             ) {
-                items(images, key = { it.id }) { meta ->
-                    ImageListItem(
-                        meta = meta,
-                        vm = vm,
-                        onClick = { selectedIndex = images.indexOf(meta) },
-                        onRename = {
-                            renameTarget = meta
-                            renameText = meta.displayName
-                        },
-                        onExport = {
-                            pendingExport = meta
-                            exportLauncher.launch(suggestedName(meta))
-                        },
-                        onDelete = { deleteTarget = meta }
-                    )
+                importing?.let { progress ->
+                    ImportProgressBanner(progress)
+                    Divider(color = WeChatColors.Divider, thickness = 0.5.dp)
+                }
+                LazyColumn(modifier = Modifier.fillMaxSize()) {
+                    items(images, key = { it.id }) { meta ->
+                        ImageListItem(
+                            meta = meta,
+                            vm = vm,
+                            onClick = { selectedIndex = images.indexOf(meta) },
+                            onRename = {
+                                renameTarget = meta
+                                renameText = meta.displayName
+                            },
+                            onExport = {
+                                pendingExport = meta
+                                exportLauncher.launch(suggestedName(meta))
+                            },
+                            onDelete = { deleteTarget = meta }
+                        )
+                    }
                 }
             }
         }
@@ -416,6 +424,47 @@ private fun metaInfo(meta: ImageMeta): String {
     val kb = meta.size / 1024.0
     val size = if (kb >= 1024) "%.1fM".format(kb / 1024) else "%.0fK".format(kb)
     return "$size · $date"
+}
+
+/** 导入进行中的细进度条，逐张推进，列表同步长出新条目。 */
+@Composable
+private fun ImportProgressBanner(progress: ImportingState) {
+    val fraction = (progress.done.toFloat() / progress.total.coerceAtLeast(1)).coerceIn(0f, 1f)
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(WeChatColors.Surface)
+            .padding(horizontal = 16.dp, vertical = 10.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = "正在导入 ${progress.done}/${progress.total}",
+                style = MaterialTheme.typography.bodySmall,
+                color = WeChatColors.TextSecondary,
+                modifier = Modifier.weight(1f)
+            )
+            Text(
+                text = "${(fraction * 100).toInt()}%",
+                style = MaterialTheme.typography.bodySmall,
+                color = WeChatColors.TextSecondary
+            )
+        }
+        Spacer(Modifier.height(6.dp))
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(2.dp)
+                .clip(RoundedCornerShape(1.dp))
+                .background(WeChatColors.Divider)
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(fraction)
+                    .fillMaxHeight()
+                    .background(WeChatColors.Green)
+            )
+        }
+    }
 }
 
 @Composable

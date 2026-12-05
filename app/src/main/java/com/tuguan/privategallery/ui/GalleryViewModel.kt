@@ -12,6 +12,12 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 
+/** 导入进度：done/total 用于进度条。 */
+data class ImportingState(
+    val done: Int,
+    val total: Int
+)
+
 class GalleryViewModel(app: Application) : AndroidViewModel(app) {
 
     private val repository = ImageRepository(app.applicationContext)
@@ -22,8 +28,16 @@ class GalleryViewModel(app: Application) : AndroidViewModel(app) {
     private val _message = MutableStateFlow<String?>(null)
     val message: StateFlow<String?> = _message.asStateFlow()
 
+    private val _importing = MutableStateFlow<ImportingState?>(null)
+    val importing: StateFlow<ImportingState?> = _importing.asStateFlow()
+
     init {
         refresh()
+        // 旧版本加密图片在后台转成明文，只发生一次
+        viewModelScope.launch {
+            repository.migrateLegacy()
+            _images.value = repository.getAll()
+        }
     }
 
     fun refresh() = viewModelScope.launch {
@@ -31,7 +45,16 @@ class GalleryViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun import(uris: List<Uri>) = viewModelScope.launch {
-        val result = repository.importPhotos(uris)
+        if (uris.isEmpty()) return@launch
+        _importing.value = ImportingState(0, uris.size)
+        val result = repository.importPhotos(uris) { done, total, meta ->
+            _importing.value = ImportingState(done, total)
+            // 每导入一张就加到列表里，不用等全部完成
+            if (meta != null) {
+                _images.value = (_images.value + meta).sortedByDescending { it.addedAt }
+            }
+        }
+        _importing.value = null
         _images.value = repository.getAll()
         _message.value = buildString {
             append("导入 ${result.imported} 张，已清理原文件 ${result.sourceDeleted} 张")
