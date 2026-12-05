@@ -33,10 +33,11 @@ class GalleryViewModel(app: Application) : AndroidViewModel(app) {
 
     init {
         refresh()
-        // 旧版本加密图片在后台转成明文，只发生一次
+        // 旧版本文件在后台统一转成信封加密，只发生一次
         viewModelScope.launch {
-            repository.migrateLegacy()
+            repository.migrate()
             _images.value = repository.getAll()
+            repository.keyProblem?.let { _message.value = it }
         }
     }
 
@@ -56,7 +57,7 @@ class GalleryViewModel(app: Application) : AndroidViewModel(app) {
         }
         _importing.value = null
         _images.value = repository.getAll()
-        _message.value = buildString {
+        _message.value = repository.keyProblem ?: buildString {
             append("导入 ${result.imported} 张，已清理原文件 ${result.sourceDeleted} 张")
             if (result.sourceNotDeleted > 0) {
                 append("；${result.sourceNotDeleted} 张原文件未能删除，请手动处理")
@@ -109,7 +110,11 @@ class GalleryViewModel(app: Application) : AndroidViewModel(app) {
         onPreview: (Bitmap, Int, Int) -> Unit
     ) = viewModelScope.launch {
         repository.loadForViewer(id, onPreview)
+        repository.keyProblem?.let { _message.value = it }
     }
+
+    /** 锁屏 / 退到后台后清掉已解码的位图与内存密钥。 */
+    fun purgeSessionMemory() = repository.purgeSessionMemory()
 
     fun consumeMessage() {
         _message.value = null

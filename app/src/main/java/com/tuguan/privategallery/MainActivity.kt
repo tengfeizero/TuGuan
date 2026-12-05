@@ -13,6 +13,7 @@ import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
+import com.tuguan.privategallery.data.SessionGuard
 import com.tuguan.privategallery.ui.GalleryScreen
 import com.tuguan.privategallery.ui.lock.AppLockManager
 import com.tuguan.privategallery.ui.lock.SecuritySettingsScreen
@@ -48,6 +49,9 @@ private fun AppRoot() {
     DisposableEffect(lifecycleOwner, destination, lockManager) {
         val observer = object : DefaultLifecycleObserver {
             override fun onStop(owner: LifecycleOwner) {
+                // 退到后台就把敏感内存清掉：DEK 归零、已解码的位图全部丢弃。
+                // 回到前台时按需重新向 Keystore 解包，只多几毫秒。
+                SessionGuard.purge()
                 backgroundAt = System.currentTimeMillis()
             }
 
@@ -55,6 +59,7 @@ private fun AppRoot() {
                 if (destination == Destination.CONTENT) {
                     val elapsed = System.currentTimeMillis() - backgroundAt
                     if (elapsed >= lockManager.autoLockMillis()) {
+                        SessionGuard.purge()
                         destination = Destination.UNLOCK
                         showSettings = false
                     }
@@ -87,7 +92,10 @@ private fun AppRoot() {
         )
 
         destination == Destination.CONTENT -> GalleryScreen(
-            onLock = { destination = Destination.UNLOCK },
+            onLock = {
+                SessionGuard.purge()
+                destination = Destination.UNLOCK
+            },
             onOpenSecuritySettings = { showSettings = true }
         )
     }

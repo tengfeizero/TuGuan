@@ -27,87 +27,204 @@ data class ImportResult(
 )
 
 /**
- * 图片仓库：文件都放在 Context.filesDir 下，文件名用随机 id。
+ * 图片仓库。
  *
- * 安全边界：filesDir 是应用私有目录，其他应用（文件管理器、相册、媒体库）在未 root 的
- * 情况下无法读取或扫描到；manifest 也已关闭备份导出。因此这里直接保存原始图片字节，
- * 不再对大文件做 Keystore AES 加解密——Android Keystore 处理大块数据要跨进程拷贝，
- * 4MB 文件往往要几百毫秒到数秒，导入和打开都会被拖慢。
+ * 存储方案是**信封加密**：图片本体用 32 字节的 DEK 做 AES-256-GCM，DEK 本身由
+ * Android Keystore 里的 KEK 包裹（见 [KeyVault]）。这样 data 目录被整包拷走也只是密文，
+ * 而没有 Keystore（TEE）里的 KEK 就解不开；同时大文件加解密都在本进程用 AES 指令完成，
+ * 4MB 只需几十毫秒，不像直接把大文件交给 Keystore 那样要跨进程搬运、动辄数秒。
  *
- * 旧版本留下的 <id>.enc 密文由 [migrateLegacy] 自动转成 <id>.img 明文。
+ * 目录结构：
+ * - `files/images/<id>.img`  原图（信封加密）
+ * - `files/thumbs/<id>.jpg`  列表缩略图 240px（信封加密）
+ * - `files/previews/<id>.jpg` 查看用预览 2048px（信封加密，首次查看时生成）
+ * - `files/keys/dek.wrapped` KEK 包裹后的 DEK
+ * - `files/metadata.json`    索引与显示名
+ *
+ * 旧版本遗留的 `<id>.enc`（Keystore 直加密）与 `<id>.img`（明文）由 [migrate] 自动转换。
  */
 class ImageRepository(private val context: Context) {
 
-    // 仅用于迁移旧密文
+    // 仅用于迁移旧版「Keystore 直加密」文件
     private val legacyCrypto = CryptoManager()
     private val mutex = Mutex()
 
     private val imageDir = File(context.filesDir, "images").apply { if (!exists()) mkdirs() }
     private val thumbDir = File(context.filesDir, "thumbs").apply { if (!exists()) mkdirs() }
+    private val previewDir = File(context.filesDir, "previews").apply { if (!exists()) mkdirs() }
     private val metaFile = File(context.filesDir, "metadata.json")
 
-    // 原图像素尺寸只读文件头，很便宜；记在内存里避免重复读。
+    // 原图像素尺寸：优先来自元数据，避免为了算缩放上限去解密整张图。
     private val dimCache = ConcurrentHashMap<String, Pair<Int, Int>>()
 
-    // 内存缓存：解码结果按 Bitmap 字节数计入，容量取进程可用内存的 1/8。
+    // 解码结果缓存，按 Bitmap 字节数计入，容量取进程可用内存的 1/8。
     private val bitmapCache = object : LruCache<String, Bitmap>(
         maxOf(4 * 1024 * 1024, (Runtime.getRuntime().maxMemory() / 8).toInt())
     ) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
     }
 
-    private fun imageFile(id: String) = File(imageDir, "$id.img")
-    private fun legacyFile(id: String) = File(imageDir, "$id.enc")
-    private fun thumbFile(id: String) = File(thumbDir, "$id.jpg")
-    private fun legacyThumbFile(id: String) = File(thumbDir, "$id.enc")
+    /** 密钥不可用时的提示；为空表示正常。 */
+    @Volatile
+    var keyProblem: String? = null
+        private set
 
-    suspend fun getAll(): List<ImageMeta> = withContext(Dispatchers.IO) {
-        mutex.withLock { readMetaLocked().sortedByDescending { it.addedAt } }
+    init {
+        KeyVault.init(context)
+        SessionGuard.register { purgeSessionMemory() }
     }
 
+    private fun imageFile(id: String) = File(imageDir, "$id.img")
+    private fun legacyImageFile(id: String) = File(imageDir, "$id.enc")
+    private fun thumbFile(id: String) = File(thumbDir, "$id.jpg")
+    private fun legacyThumbFile(id: String) = File(thumbDir, "$id.enc")
+    private fun previewFile(id: String) = File(previewDir, "$id.jpg")
+
+    suspend fun getAll(): List<ImageMeta> = withContext(Dispatchers.IO) {
+        val list = mutex.withLock { readMetaLocked() }
+        list.forEach { meta ->
+            if (meta.width > 0 && meta.height > 0) dimCache[meta.id] = meta.width to meta.height
+        }
+        list.sortedByDescending { it.addedAt }
+    }
+
+    // ---------------------------------------------------------------- 迁移
+
     /**
-     * 旧版密文迁移成明文：先迁缩略图（小文件，列表马上变快），再逐个迁原图。
-     * 迁移是全后台的，失败的文件保留密文，下次启动再试。
+     * 把历史版本的文件统一成信封加密格式。全部在后台跑，失败的文件保留原样下次再试。
+     *
+     * 三种来源：
+     * 1. `<id>.enc`  Keystore 直加密（最早的版本）-> 解密后重新用 DEK 加密
+     * 2. `<id>.img`  明文（上一个版本）-> 原地重新加密
+     * 3. 明文缩略图 -> 原地重新加密
      */
-    suspend fun migrateLegacy(onProgress: ((String) -> Unit)? = null) = withContext(Dispatchers.IO) {
-        // 1) 缩略图：几十 KB，几乎瞬时
+    suspend fun migrate(onProgress: ((String) -> Unit)? = null) = withContext(Dispatchers.IO) {
+        val key = try {
+            KeyVault.dataKey()
+        } catch (e: Exception) {
+            keyProblem = e.message ?: "加密密钥暂不可用"
+            return@withContext
+        }
+
+        // 清掉上次中断留下的临时文件；若剩有 .old 备份而主文件缺失，说明上个版本交换到一半，
+        // 先把备份恢复回去，绝不留下「两个文件都没有」的状态。
+        listOf(imageDir, thumbDir, previewDir).forEach { dir ->
+            dir.listFiles()?.forEach { f ->
+                val name = f.name
+                when {
+                    name.endsWith(".part") || name.endsWith(".tmp") || name.endsWith(".reenc") -> f.delete()
+                    name.endsWith(".old") -> {
+                        val base = File(dir, name.removeSuffix(".old"))
+                        if (base.exists()) f.delete() else f.renameTo(base)
+                    }
+                }
+            }
+        }
+
+        val dimUpdates = HashMap<String, Pair<Int, Int>>()
+
+        // 1) 旧版 Keystore 密文：缩略图（小）先来，原图（大）随后
         thumbDir.listFiles { f -> f.name.endsWith(".enc") }?.forEach { enc ->
             val id = enc.name.removeSuffix(".enc")
             try {
                 val plain = legacyCrypto.decrypt(enc.readBytes())
-                thumbFile(id).writeBytes(plain)
+                EnvelopeCrypto.encryptBytesToFile(key, plain, thumbFile(id))
                 enc.delete()
             } catch (_: Exception) {
-                // 坏掉的缩略图直接丢，用原图重新生成
+                // 坏掉的缩略图直接丢，稍后从原图重建
                 enc.delete()
             }
         }
 
-        // 2) 原图：大文件逐个转换，成功后删除密文
-        val encrypted = imageDir.listFiles { f -> f.name.endsWith(".enc") } ?: return@withContext
-        if (encrypted.isEmpty()) return@withContext
-        encrypted.forEachIndexed { index, enc ->
+        val legacyImages = imageDir.listFiles { f -> f.name.endsWith(".enc") } ?: emptyArray()
+        legacyImages.forEachIndexed { index, enc ->
             val id = enc.name.removeSuffix(".enc")
-            val target = imageFile(id)
+            onProgress?.invoke("正在转换旧图片 ${index + 1}/${legacyImages.size}")
             try {
-                if (target.exists()) {
-                    enc.delete()
-                } else {
-                    val plain = legacyCrypto.decrypt(enc.readBytes())
-                    val tmp = File(imageDir, "$id.migrating")
-                    FileOutputStream(tmp).use { it.write(plain) }
-                    if (tmp.renameTo(target)) enc.delete() else tmp.delete()
-                }
+                val plain = legacyCrypto.decrypt(enc.readBytes())
+                val dims = boundsOf(plain)
+                EnvelopeCrypto.encryptBytesToFile(key, plain, imageFile(id))
+                enc.delete()
+                if (dims != null) dimUpdates[id] = dims
             } catch (_: Exception) {
                 // 保留密文，下次启动再试
             }
-            onProgress?.invoke("正在转换旧图片 ${index + 1}/${encrypted.size}")
         }
+
+        // 2) 上一个版本的明文原图：流式重加密，避免整张读进内存
+        val plainImages = imageDir.listFiles { f ->
+            f.name.endsWith(".img") && !EnvelopeCrypto.isEnvelope(f)
+        } ?: emptyArray()
+        plainImages.forEachIndexed { index, plain ->
+            val id = plain.name.removeSuffix(".img")
+            onProgress?.invoke("正在加密旧图片 ${index + 1}/${plainImages.size}")
+            try {
+                boundsOf(plain)?.let { dimUpdates[id] = it }
+                val staged = File(imageDir, "$id.reenc")
+                EnvelopeCrypto.encryptFileToFile(key, plain, staged)
+                if (!swapIn(plain, staged)) staged.delete()
+            } catch (_: Exception) {
+                File(imageDir, "$id.reenc").delete()
+            }
+        }
+
+        // 3) 明文缩略图
+        thumbDir.listFiles { f ->
+            f.name.endsWith(".jpg") && !EnvelopeCrypto.isEnvelope(f)
+        }?.forEach { plain ->
+            try {
+                val staged = File(thumbDir, "${plain.name}.reenc")
+                EnvelopeCrypto.encryptFileToFile(key, plain, staged)
+                if (!swapIn(plain, staged)) staged.delete()
+            } catch (_: Exception) {
+            }
+        }
+
+        if (dimUpdates.isNotEmpty()) applyDims(dimUpdates)
+    }
+
+    /** 把迁移过程中读到的尺寸补进元数据，下次打开查看页就不必再解密。 */
+    private suspend fun applyDims(updates: Map<String, Pair<Int, Int>>) {
+        mutex.withLock {
+            val list = readMetaLocked()
+            var changed = false
+            val next = list.map { meta ->
+                val dims = updates[meta.id]
+                if (dims != null && (meta.width != dims.first || meta.height != dims.second)) {
+                    changed = true
+                    meta.copy(width = dims.first, height = dims.second)
+                } else {
+                    meta
+                }
+            }
+            if (changed) writeMetaLocked(next)
+        }
+        updates.forEach { (id, dims) -> dimCache[id] = dims }
     }
 
     /**
-     * 导入：流式拷贝到私有目录，不加密；保存完成即生成缩略图，
-     * 每导入一张列表就立刻多一张。
+     * 用已加密完成的 [staged] 替换原文件 [original]：
+     * 先把旧文件改名成 `.old`，新文件就位后才删备份。任一步失败都回滚，
+     * 不会出现「旧的已经删了、新的又没到位」这种丢图状态。
+     */
+    private fun swapIn(original: File, staged: File): Boolean {
+        val backup = File(original.parentFile, original.name + ".old")
+        backup.delete()
+        if (!original.renameTo(backup)) return false
+        if (staged.renameTo(original)) {
+            backup.delete()
+            return true
+        }
+        backup.renameTo(original)
+        return false
+    }
+
+    // ---------------------------------------------------------------- 导入
+
+    /**
+     * 导入：先把源文件流式落到临时文件，再流式加密成 `<id>.img`，
+     * 然后用这份临时明文生成缩略图、读出原始尺寸，最后删掉临时明文。
+     * 只有全部成功后才删除用户的原文件。
      */
     suspend fun importPhotos(
         uris: List<Uri>,
@@ -119,62 +236,76 @@ class ImageRepository(private val context: Context) {
         var failed = 0
         val total = uris.size
 
+        val key = try {
+            KeyVault.dataKey()
+        } catch (e: KeyUnavailableException) {
+            keyProblem = e.message
+            return@withContext ImportResult(0, 0, 0, total)
+        } catch (e: Exception) {
+            keyProblem = "加密密钥暂不可用"
+            return@withContext ImportResult(0, 0, 0, total)
+        }
+
         for ((index, uri) in uris.withIndex()) {
             var tempFile: File? = null
+            var assignedId: String? = null
             var meta: ImageMeta? = null
             try {
                 val displayName = queryDisplayName(uri) ?: "图片_${System.currentTimeMillis()}.jpg"
                 val mimeType = context.contentResolver.getType(uri) ?: "image/jpeg"
                 val id = UUID.randomUUID().toString()
+                assignedId = id
 
-                val tmpFile = File(imageDir, "$id.tmp")
-                tempFile = tmpFile
-                // 流式写入，避免整张图先读进内存
+                val tmp = File(imageDir, "$id.tmp")
+                tempFile = tmp
                 context.contentResolver.openInputStream(uri)?.use { input ->
-                    FileOutputStream(tmpFile).use { out ->
+                    FileOutputStream(tmp).use { out ->
                         input.copyTo(out, 64 * 1024)
                         out.flush()
                         out.fd.sync()
                     }
                 } ?: throw IllegalArgumentException("无法读取该图片")
 
-                if (tmpFile.length() == 0L) throw IllegalArgumentException("图片内容为空")
-                val size = tmpFile.length()
+                if (tmp.length() == 0L) throw IllegalArgumentException("图片内容为空")
+                val size = tmp.length()
 
-                val finalFile = imageFile(id)
-                if (!tmpFile.renameTo(finalFile)) throw IllegalStateException("保存图片失败")
-                tempFile = null
+                // 加密原图（流式，内存占用恒定）
+                EnvelopeCrypto.encryptFileToFile(key, tmp, imageFile(id))
 
-                // 立刻生成缩略图，列表不用再等解码
-                decodeSampledFile(finalFile, 240)?.let { saveThumbFile(id, it) }
-
-                // 记下原始尺寸，查看页省一次读头
+                // 明文还在这里：顺手拿尺寸、生成缩略图，然后立刻删掉
                 val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                BitmapFactory.decodeFile(finalFile.absolutePath, bounds)
-                if (bounds.outWidth > 0 && bounds.outHeight > 0) {
-                    dimCache[id] = bounds.outWidth to bounds.outHeight
-                }
+                BitmapFactory.decodeFile(tmp.absolutePath, bounds)
+                val w = bounds.outWidth
+                val h = bounds.outHeight
+                decodeSampledFile(tmp, THUMB_SIZE)?.let { saveThumb(id, it) }
+                tmp.delete()
+                tempFile = null
 
                 val newMeta = ImageMeta(
                     id = id,
                     displayName = displayName,
                     mimeType = mimeType,
                     size = size,
-                    addedAt = System.currentTimeMillis()
+                    addedAt = System.currentTimeMillis(),
+                    width = maxOf(w, 0),
+                    height = maxOf(h, 0)
                 )
                 mutex.withLock {
                     val list = readMetaLocked().toMutableList()
                     list.add(newMeta)
                     writeMetaLocked(list)
                 }
+                if (w > 0 && h > 0) dimCache[id] = w to h
                 meta = newMeta
                 imported++
 
-                // 只有确认写入成功后才删除原文件，避免丢失照片。
+                // 确认落盘成功后才删除原文件，避免丢照片
                 if (deleteSource(uri)) deleted++ else notDeleted++
             } catch (e: Exception) {
                 failed++
                 tempFile?.delete()
+                // 清掉可能写了一半的密文，避免留下没有元数据的孤儿文件
+                assignedId?.let { imageFile(it).delete() }
             }
             onProgress(index + 1, total, meta)
         }
@@ -182,9 +313,11 @@ class ImageRepository(private val context: Context) {
         ImportResult(imported, deleted, notDeleted, failed)
     }
 
+    // ---------------------------------------------------------------- 导出 / 改名 / 删除
+
     suspend fun export(id: String, target: Uri): Boolean = withContext(Dispatchers.IO) {
         try {
-            val plain = readPlainBytes(id) ?: return@withContext false
+            val plain = readOriginalBytes(id) ?: return@withContext false
             val out = context.contentResolver.openOutputStream(target) ?: return@withContext false
             out.use {
                 it.write(plain)
@@ -223,42 +356,63 @@ class ImageRepository(private val context: Context) {
             }
         }
         if (ok) {
-            synchronized(bitmapCache) {
-                bitmapCache.remove("thumb:$id")
-                bitmapCache.remove("fit:$id")
-                bitmapCache.remove("orig:$id")
-            }
-            dimCache.remove(id)
+            evict(id)
             imageFile(id).delete()
-            legacyFile(id).delete()
+            legacyImageFile(id).delete()
             thumbFile(id).delete()
             legacyThumbFile(id).delete()
-        } else false
+            previewFile(id).delete()
+        }
+        ok
     }
 
-    /**
-     * 列表缩略图：优先读落盘的小图直接解码，完全不碰原图。
-     */
+    private fun evict(id: String) {
+        synchronized(bitmapCache) {
+            bitmapCache.remove("thumb:$id")
+            bitmapCache.remove("fit:$id")
+            bitmapCache.remove("orig:$id")
+        }
+        dimCache.remove(id)
+    }
+
+    // ---------------------------------------------------------------- 读取
+
+    /** 列表缩略图：解的是几百 KB 的加密缩略图，不碰原图。 */
     suspend fun loadBitmap(id: String, thumbnail: Boolean): Bitmap? = withContext(Dispatchers.IO) {
         val key = if (thumbnail) "thumb:$id" else "fit:$id"
         synchronized(bitmapCache) { bitmapCache.get(key) }?.let { return@withContext it }
 
-        if (thumbnail) {
-            val thumb = thumbFile(id)
-            if (thumb.exists()) {
-                BitmapFactory.decodeFile(thumb.absolutePath)?.let {
-                    synchronized(bitmapCache) { bitmapCache.put(key, it) }
-                    return@withContext it
-                }
-            }
+        val bitmap: Bitmap? = if (thumbnail) {
+            loadThumb(id) ?: buildThumb(id)
+        } else {
+            buildPreviewBitmap(id)
         }
 
-        val bitmap = decodeDeferred(id, if (thumbnail) 240 else 2048)
-        if (bitmap != null) {
-            synchronized(bitmapCache) { bitmapCache.put(key, bitmap) }
-            if (thumbnail) saveThumbFile(id, bitmap)
-        }
+        if (bitmap != null) synchronized(bitmapCache) { bitmapCache.put(key, bitmap) }
         bitmap
+    }
+
+    private fun loadThumb(id: String): Bitmap? {
+        val file = thumbFile(id)
+        if (file.exists() && EnvelopeCrypto.isEnvelope(file)) {
+            decodeEnvelope(file, 0)?.let { return it }
+        }
+        // 旧版明文缩略图 / 旧版 Keystore 密文缩略图（迁移完成前仍要能显示）
+        readPlainFile(thumbFile(id))?.let { bytes ->
+            return BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+        }
+        readPlainFile(legacyThumbFile(id))?.let { bytes ->
+            return BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+        }
+        return null
+    }
+
+    /** 缩略图缺失时从原图现解一张并落盘，只发生一次。 */
+    private fun buildThumb(id: String): Bitmap? {
+        val plain = readOriginalBytes(id) ?: return null
+        val bitmap = decodeSampled(plain, THUMB_SIZE) ?: return null
+        saveThumb(id, bitmap)
+        return bitmap
     }
 
     /**
@@ -269,39 +423,10 @@ class ImageRepository(private val context: Context) {
         val key = "orig:$id"
         synchronized(bitmapCache) { bitmapCache.get(key) }?.let { return@withContext it }
 
-        val file = imageFile(id)
-        var usedFallback = false
-        val bitmap = if (file.exists()) {
-            try {
-                BitmapFactory.decodeFile(
-                    file.absolutePath,
-                    BitmapFactory.Options().apply {
-                        inSampleSize = 1
-                        inScaled = false
-                        inPreferredConfig = Bitmap.Config.ARGB_8888
-                    }
-                ) ?: run {
-                    usedFallback = true
-                    decodeSampledFile(file, 2048)
-                }
-            } catch (e: OutOfMemoryError) {
-                usedFallback = true
-                decodeSampledFile(file, 2048)
-            } catch (e: Exception) {
-                null
-            }
-        } else {
-            // 旧版密文还没迁移完：退回解密解码
-            usedFallback = true
-            decodeDeferred(id, 2048)
-        }
-
+        val plain = readOriginalBytes(id) ?: return@withContext null
+        val bitmap = decodeFull(plain)
         if (bitmap != null) {
             synchronized(bitmapCache) { bitmapCache.put(key, bitmap) }
-            // 只有真正 1:1 解码成功时的尺寸才可信。
-            if (!usedFallback && dimCache[id] == null) {
-                dimCache[id] = bitmap.width to bitmap.height
-            }
         }
         bitmap
     }
@@ -317,73 +442,117 @@ class ImageRepository(private val context: Context) {
         synchronized(bitmapCache) { bitmapCache.get("orig:$id") }
 
     /**
-     * 查看大图的快路径：读文件头拿尺寸 + 解一张 2048 预览，立刻上屏。
-     * 1:1 全图只有双指放大后才需要，由 [loadOriginalBitmap] 按需调用。
+     * 查看页快路径：尺寸取自元数据，预览图是独立的 2048 加密小文件，
+     * 解它只要几十毫秒；1:1 原图由 [loadOriginalBitmap] 在放大时才解码。
      */
-    suspend fun loadForViewer(
-        id: String,
-        onPreview: (Bitmap, Int, Int) -> Unit
-    ) {
-        // 全图已在内存：直接当预览用，放大到 1:1 也是清晰的。
-        peekOriginal(id)?.let { cachedFull ->
-            withContext(Dispatchers.Main) { onPreview(cachedFull, cachedFull.width, cachedFull.height) }
+    suspend fun loadForViewer(id: String, onPreview: (Bitmap, Int, Int) -> Unit) {
+        peekOriginal(id)?.let { full ->
+            withContext(Dispatchers.Main) { onPreview(full, full.width, full.height) }
             return
         }
 
-        // 预览 + 尺寸都齐了：直接上屏，不用再读文件。
-        val cachedFit = peekPreview(id)
-        val cachedDim = dimCache[id]
-        if (cachedFit != null && cachedDim != null) {
-            withContext(Dispatchers.Main) { onPreview(cachedFit, cachedDim.first, cachedDim.second) }
-            return
-        }
-
-        val prepared = withContext(Dispatchers.IO) {
-            val file = imageFile(id)
-            var origW: Int
-            var origH: Int
-            var preview: Bitmap?
-
-            if (file.exists()) {
-                // 只读文件头，不加载像素
-                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                BitmapFactory.decodeFile(file.absolutePath, bounds)
-                origW = bounds.outWidth
-                origH = bounds.outHeight
-                preview = cachedFit ?: decodeSampledFile(file, 2048)?.also {
-                    synchronized(bitmapCache) { bitmapCache.put("fit:$id", it) }
-                }
-            } else {
-                // 旧版密文还没迁移：解密一次拿到尺寸和预览
-                val plain = try {
-                    legacyCrypto.decrypt(legacyFile(id).readBytes())
-                } catch (e: Exception) {
-                    return@withContext null
-                }
-                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                BitmapFactory.decodeByteArray(plain, 0, plain.size, bounds)
-                origW = bounds.outWidth
-                origH = bounds.outHeight
-                preview = cachedFit ?: decodeSampled(plain, 2048)?.also {
-                    synchronized(bitmapCache) { bitmapCache.put("fit:$id", it) }
-                }
+        // 预览已解码 + 尺寸已知：直接上屏
+        peekPreview(id)?.let { fit ->
+            dimsOf(id)?.let { dims ->
+                withContext(Dispatchers.Main) { onPreview(fit, dims.first, dims.second) }
+                return
             }
-
-            if (origW > 0 && origH > 0) dimCache[id] = origW to origH
-            Triple(origW, origH, preview)
-        } ?: return
-
-        val (origW, origH, preview) = prepared
-        if (preview != null && origW > 0 && origH > 0) {
-            withContext(Dispatchers.Main) { onPreview(preview, origW, origH) }
         }
+
+        val prepared = withContext(Dispatchers.IO) { buildPreview(id) } ?: return
+        withContext(Dispatchers.Main) { onPreview(prepared.first, prepared.second, prepared.third) }
     }
 
-    private fun readPlainBytes(id: String): ByteArray? {
-        imageFile(id).takeIf { it.exists() }?.let { return it.readBytes() }
-        legacyFile(id).takeIf { it.exists() }?.let {
+    /** 组装查看页预览：优先解预览小文件，尺寸未知时才解密原图。 */
+    private suspend fun buildPreview(id: String): Triple<Bitmap, Int, Int>? {
+        val dims = dimsOf(id)
+        val cached = peekPreview(id)
+
+        if (cached != null && dims != null) {
+            return Triple(cached, dims.first, dims.second)
+        }
+
+        // 尺寸已知 -> 只解预览小文件，几百 KB
+        if (dims != null) {
+            val file = previewFile(id)
+            if (file.exists() && EnvelopeCrypto.isEnvelope(file)) {
+                decodeEnvelope(file, 0)?.let {
+                    synchronized(bitmapCache) { bitmapCache.put("fit:$id", it) }
+                    return Triple(it, dims.first, dims.second)
+                }
+            }
+        }
+
+        // 尺寸未知或预览文件缺失：解密原图一次，同时补齐尺寸与预览文件
+        val plain = readOriginalBytes(id) ?: return null
+        val bounds = boundsOf(plain)
+        val w = bounds?.first ?: 0
+        val h = bounds?.second ?: 0
+        val bitmap = decodeSampled(plain, PREVIEW_SIZE) ?: return null
+
+        if (w > 0 && h > 0) {
+            dimCache[id] = w to h
+            applyDims(mapOf(id to (w to h)))
+            savePreview(id, bitmap)
+        }
+        synchronized(bitmapCache) { bitmapCache.put("fit:$id", bitmap) }
+        // 尺寸拿不到时退回位图自身的尺寸：至少能正常显示，只是放大到 1:1 的精度受限
+        val shownW = if (w > 0) w else bitmap.width
+        val shownH = if (h > 0) h else bitmap.height
+        return Triple(bitmap, shownW, shownH)
+    }
+
+    private fun buildPreviewBitmap(id: String): Bitmap? {
+        val dims = dimsOf(id)
+        if (dims != null) {
+            val file = previewFile(id)
+            if (file.exists() && EnvelopeCrypto.isEnvelope(file)) {
+                decodeEnvelope(file, 0)?.let { return it }
+            }
+        }
+        val plain = readOriginalBytes(id) ?: return null
+        val bitmap = decodeSampled(plain, PREVIEW_SIZE)
+        if (bitmap != null) {
+            boundsOf(plain)?.let { dimsCacheSet(id, it) }
+            savePreview(id, bitmap)
+        }
+        return bitmap
+    }
+
+    private fun dimsCacheSet(id: String, dims: Pair<Int, Int>) {
+        dimCache[id] = dims
+    }
+
+    private fun dimsOf(id: String): Pair<Int, Int>? = dimCache[id]
+
+    // ---------------------------------------------------------------- 字节读取
+
+    /** 读出原图明文：兼容信封加密、旧版明文、旧版 Keystore 密文三种形态。 */
+    private fun readOriginalBytes(id: String): ByteArray? {
+        val key = try {
+            KeyVault.dataKey()
+        } catch (e: Exception) {
+            keyProblem = e.message ?: "加密密钥暂不可用"
+            return null
+        }
+
+        val file = imageFile(id)
+        if (file.exists()) {
+            try {
+                return if (EnvelopeCrypto.isEnvelope(file)) {
+                    EnvelopeCrypto.decryptFile(key, file)
+                } else {
+                    file.readBytes()
+                }
+            } catch (_: Exception) {
+                return null
+            }
+        }
+
+        val legacy = legacyImageFile(id)
+        if (legacy.exists()) {
             return try {
-                legacyCrypto.decrypt(it.readBytes())
+                legacyCrypto.decrypt(legacy.readBytes())
             } catch (_: Exception) {
                 null
             }
@@ -391,26 +560,142 @@ class ImageRepository(private val context: Context) {
         return null
     }
 
-    /** 明文优先走文件解码（mmap，不占额外内存），旧密文才解密成字节数组再解。 */
-    private fun decodeDeferred(id: String, target: Int): Bitmap? {
-        imageFile(id).takeIf { it.exists() }?.let { return decodeSampledFile(it, target) }
-        val plain = readPlainBytes(id) ?: return null
+    /** 读未加密的小文件（旧版缩略图过渡期用）。 */
+    private fun readPlainFile(file: File): ByteArray? {
+        if (!file.exists() || EnvelopeCrypto.isEnvelope(file)) return null
         return try {
-            decodeSampled(plain, target)
+            file.readBytes()
         } catch (_: Exception) {
             null
         }
     }
 
-    private fun saveThumbFile(id: String, bitmap: Bitmap) {
+    // ---------------------------------------------------------------- 写入辅助
+
+    private fun saveThumb(id: String, bitmap: Bitmap) {
         try {
-            FileOutputStream(thumbFile(id)).use { out ->
-                bitmap.compress(Bitmap.CompressFormat.JPEG, 85, out)
+            val key = KeyVault.dataKey()
+            EnvelopeCrypto.writeEncrypted(key, thumbFile(id)) { buffer ->
+                bitmap.compress(Bitmap.CompressFormat.JPEG, 85, buffer)
             }
         } catch (_: Exception) {
             // 落盘失败只影响下次加载速度，不阻断本次显示
         }
     }
+
+    private fun savePreview(id: String, bitmap: Bitmap) {
+        try {
+            val key = KeyVault.dataKey()
+            EnvelopeCrypto.writeEncrypted(key, previewFile(id)) { buffer ->
+                bitmap.compress(Bitmap.CompressFormat.JPEG, 88, buffer)
+            }
+        } catch (_: Exception) {
+            // 同上：预览文件是可选的加速缓存
+        }
+    }
+
+    // ---------------------------------------------------------------- 解码辅助
+
+    private fun decodeEnvelope(file: File, targetSize: Int): Bitmap? {
+        val plain = try {
+            EnvelopeCrypto.decryptFile(KeyVault.dataKey(), file)
+        } catch (e: KeyUnavailableException) {
+            keyProblem = e.message
+            return null
+        } catch (_: Exception) {
+            return null
+        }
+        return if (targetSize <= 0) {
+            BitmapFactory.decodeByteArray(plain, 0, plain.size)
+        } else {
+            decodeSampled(plain, targetSize)
+        }
+    }
+
+    private fun decodeFull(bytes: ByteArray): Bitmap? = try {
+        BitmapFactory.decodeByteArray(
+            bytes, 0, bytes.size,
+            BitmapFactory.Options().apply {
+                inSampleSize = 1
+                inScaled = false
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+        )
+    } catch (e: OutOfMemoryError) {
+        decodeSampled(bytes, PREVIEW_SIZE)
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun boundsOf(bytes: ByteArray): Pair<Int, Int>? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        return if (bounds.outWidth > 0 && bounds.outHeight > 0) {
+            bounds.outWidth to bounds.outHeight
+        } else {
+            null
+        }
+    }
+
+    private fun boundsOf(file: File): Pair<Int, Int>? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, bounds)
+        return if (bounds.outWidth > 0 && bounds.outHeight > 0) {
+            bounds.outWidth to bounds.outHeight
+        } else {
+            null
+        }
+    }
+
+    private fun decodeSampled(bytes: ByteArray, targetSize: Int): Bitmap? {
+        val dims = boundsOf(bytes) ?: return null
+        var sample = 1
+        if (targetSize > 0) {
+            while (dims.first / sample > targetSize || dims.second / sample > targetSize) {
+                sample *= 2
+            }
+        }
+        val options = BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inScaled = false
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        return try {
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+        } catch (_: OutOfMemoryError) {
+            null
+        }
+    }
+
+    private fun decodeSampledFile(file: File, targetSize: Int): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+
+        var sample = 1
+        if (targetSize > 0) {
+            while (bounds.outWidth / sample > targetSize || bounds.outHeight / sample > targetSize) {
+                sample *= 2
+            }
+        }
+        val options = BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inScaled = false
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        return try {
+            BitmapFactory.decodeFile(file.absolutePath, options)
+        } catch (_: OutOfMemoryError) {
+            null
+        }
+    }
+
+    /** 锁屏 / 退到后台时调用：丢掉所有已解码的位图。 */
+    fun purgeSessionMemory() {
+        synchronized(bitmapCache) { bitmapCache.evictAll() }
+    }
+
+    // ---------------------------------------------------------------- 系统交互
 
     private fun queryDisplayName(uri: Uri): String? {
         val projection = arrayOf(OpenableColumns.DISPLAY_NAME)
@@ -423,9 +708,7 @@ class ImageRepository(private val context: Context) {
         }
     }
 
-    /**
-     * 尝试删除 SAF 选中的原文件。部分提供者不允许删除，返回 false。
-     */
+    /** 尝试删除 SAF 选中的原文件。部分提供者不允许删除，返回 false。 */
     private fun deleteSource(uri: Uri): Boolean {
         try {
             context.contentResolver.takePersistableUriPermission(
@@ -433,7 +716,7 @@ class ImageRepository(private val context: Context) {
                 Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
             )
         } catch (_: Exception) {
-            // 没有 WRITE 授权时忽略，继续尝试删除。
+            // 没有 WRITE 授权时忽略，继续尝试删除
         }
 
         return try {
@@ -448,41 +731,7 @@ class ImageRepository(private val context: Context) {
         }
     }
 
-    private fun decodeSampledFile(file: File, targetSize: Int): Bitmap? {
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeFile(file.absolutePath, bounds)
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
-
-        var sample = 1
-        while (bounds.outWidth / sample > targetSize || bounds.outHeight / sample > targetSize) {
-            sample *= 2
-        }
-
-        val options = BitmapFactory.Options().apply {
-            inSampleSize = sample
-            inScaled = false
-            inPreferredConfig = Bitmap.Config.ARGB_8888
-        }
-        return BitmapFactory.decodeFile(file.absolutePath, options)
-    }
-
-    private fun decodeSampled(bytes: ByteArray, targetSize: Int): Bitmap? {
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
-
-        var sample = 1
-        while (bounds.outWidth / sample > targetSize || bounds.outHeight / sample > targetSize) {
-            sample *= 2
-        }
-
-        val options = BitmapFactory.Options().apply {
-            inSampleSize = sample
-            inScaled = false
-            inPreferredConfig = Bitmap.Config.ARGB_8888
-        }
-        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
-    }
+    // ---------------------------------------------------------------- 元数据
 
     private fun readMetaLocked(): List<ImageMeta> {
         if (!metaFile.exists()) return emptyList()
@@ -497,11 +746,13 @@ class ImageRepository(private val context: Context) {
                     displayName = obj.getString("displayName"),
                     mimeType = obj.optString("mimeType", "image/jpeg"),
                     size = obj.optLong("size", 0L),
-                    addedAt = obj.optLong("addedAt", 0L)
+                    addedAt = obj.optLong("addedAt", 0L),
+                    width = obj.optInt("width", 0),
+                    height = obj.optInt("height", 0)
                 )
             }
         } catch (e: Exception) {
-            // 元数据损坏时留一份现场，避免悄悄覆盖用户数据。
+            // 元数据损坏时留一份现场，避免悄悄覆盖用户数据
             val backup = File(context.filesDir, "metadata.json.corrupt.${System.currentTimeMillis()}")
             try { metaFile.renameTo(backup) } catch (_: Exception) { }
             emptyList()
@@ -518,6 +769,8 @@ class ImageRepository(private val context: Context) {
                     put("mimeType", meta.mimeType)
                     put("size", meta.size)
                     put("addedAt", meta.addedAt)
+                    put("width", meta.width)
+                    put("height", meta.height)
                 }
             )
         }
@@ -529,5 +782,10 @@ class ImageRepository(private val context: Context) {
             out.fd.sync()
         }
         if (!temp.renameTo(metaFile)) throw IllegalStateException("写入元数据失败")
+    }
+
+    private companion object {
+        const val THUMB_SIZE = 240
+        const val PREVIEW_SIZE = 2048
     }
 }
