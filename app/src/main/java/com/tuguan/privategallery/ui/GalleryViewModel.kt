@@ -1,0 +1,75 @@
+package com.tuguan.privategallery.ui
+
+import android.app.Application
+import android.graphics.Bitmap
+import android.net.Uri
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.tuguan.privategallery.data.ImageMeta
+import com.tuguan.privategallery.data.ImageRepository
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+
+class GalleryViewModel(app: Application) : AndroidViewModel(app) {
+
+    private val repository = ImageRepository(app.applicationContext)
+
+    private val _images = MutableStateFlow<List<ImageMeta>>(emptyList())
+    val images: StateFlow<List<ImageMeta>> = _images.asStateFlow()
+
+    private val _message = MutableStateFlow<String?>(null)
+    val message: StateFlow<String?> = _message.asStateFlow()
+
+    init {
+        refresh()
+    }
+
+    fun refresh() = viewModelScope.launch {
+        _images.value = repository.getAll()
+    }
+
+    fun import(uris: List<Uri>) = viewModelScope.launch {
+        val result = repository.importPhotos(uris)
+        _images.value = repository.getAll()
+        _message.value = buildString {
+            append("导入 ${result.imported} 张，已清理原文件 ${result.sourceDeleted} 张")
+            if (result.sourceNotDeleted > 0) {
+                append("；${result.sourceNotDeleted} 张原文件未能删除，请手动处理")
+            }
+            if (result.failed > 0) append("；失败 ${result.failed} 张")
+        }
+    }
+
+    fun export(id: String, target: Uri) = viewModelScope.launch {
+        _message.value = if (repository.export(id, target)) "已导出到选定位置" else "导出失败"
+    }
+
+    fun rename(id: String, name: String) = viewModelScope.launch {
+        if (repository.rename(id, name)) {
+            _images.value = repository.getAll()
+            _message.value = "已重命名"
+        } else {
+            _message.value = "重命名失败"
+        }
+    }
+
+    fun delete(id: String) = viewModelScope.launch {
+        if (repository.delete(id)) {
+            _images.value = repository.getAll()
+            _message.value = "已删除"
+        } else {
+            _message.value = "删除失败"
+        }
+    }
+
+    fun loadBitmap(id: String, thumbnail: Boolean, onLoaded: (Bitmap?) -> Unit) =
+        viewModelScope.launch {
+            onLoaded(repository.loadBitmap(id, thumbnail))
+        }
+
+    fun consumeMessage() {
+        _message.value = null
+    }
+}

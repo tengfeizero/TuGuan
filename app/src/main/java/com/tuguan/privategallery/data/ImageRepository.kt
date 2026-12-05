@@ -1,0 +1,255 @@
+package com.tuguan.privategallery.data
+
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.provider.DocumentsContract
+import android.provider.OpenableColumns
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+import java.util.UUID
+
+data class ImportResult(
+    val imported: Int,
+    val sourceDeleted: Int,
+    val sourceNotDeleted: Int,
+    val failed: Int
+)
+
+/**
+ * 图片仓库：所有文件放在 Context.filesDir 下，外部应用和系统相册无法扫描到。
+ * 文件名使用随机 UUID，元数据单独保存在 metadata.json。
+ */
+class ImageRepository(private val context: Context) {
+
+    private val crypto = CryptoManager()
+    private val mutex = Mutex()
+
+    private val imageDir = File(context.filesDir, "images").apply { if (!exists()) mkdirs() }
+    private val metaFile = File(context.filesDir, "metadata.json")
+
+    suspend fun getAll(): List<ImageMeta> = withContext(Dispatchers.IO) {
+        mutex.withLock { readMetaLocked().sortedByDescending { it.addedAt } }
+    }
+
+    suspend fun importPhotos(uris: List<Uri>): ImportResult = withContext(Dispatchers.IO) {
+        var imported = 0
+        var deleted = 0
+        var notDeleted = 0
+        var failed = 0
+
+        for (uri in uris) {
+            var tempFile: File? = null
+            try {
+                val displayName = queryDisplayName(uri) ?: "图片_${System.currentTimeMillis()}.jpg"
+                val mimeType = context.contentResolver.getType(uri) ?: "image/jpeg"
+
+                val plain = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    ?: throw IllegalArgumentException("无法读取该图片")
+                if (plain.isEmpty()) throw IllegalArgumentException("图片内容为空")
+
+                val encrypted = crypto.encrypt(plain)
+                val id = UUID.randomUUID().toString()
+
+                tempFile = File(imageDir, "$id.tmp")
+                FileOutputStream(tempFile).use { out ->
+                    out.write(encrypted)
+                    out.flush()
+                    out.fd.sync()
+                }
+
+                val finalFile = File(imageDir, "$id.enc")
+                if (!tempFile.renameTo(finalFile)) throw IllegalStateException("保存加密文件失败")
+                tempFile = null
+
+                val meta = ImageMeta(
+                    id = id,
+                    displayName = displayName,
+                    mimeType = mimeType,
+                    size = plain.size.toLong(),
+                    addedAt = System.currentTimeMillis()
+                )
+
+                mutex.withLock {
+                    val list = readMetaLocked().toMutableList()
+                    list.add(meta)
+                    writeMetaLocked(list)
+                }
+
+                imported++
+
+                // 只有确认写入成功后才删除原文件，避免丢失照片。
+                if (deleteSource(uri)) deleted++ else notDeleted++
+            } catch (e: Exception) {
+                failed++
+                tempFile?.delete()
+            }
+        }
+
+        ImportResult(imported, deleted, notDeleted, failed)
+    }
+
+    suspend fun export(id: String, target: Uri): Boolean = withContext(Dispatchers.IO) {
+        try {
+            val file = File(imageDir, "$id.enc")
+            if (!file.exists()) return@withContext false
+            val plain = crypto.decrypt(file.readBytes())
+            val out = context.contentResolver.openOutputStream(target) ?: return@withContext false
+            out.use {
+                it.write(plain)
+                it.flush()
+            }
+            true
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    suspend fun rename(id: String, newDisplayName: String): Boolean = withContext(Dispatchers.IO) {
+        val name = newDisplayName.trim()
+        if (name.isEmpty()) return@withContext false
+
+        var ok = false
+        mutex.withLock {
+            val list = readMetaLocked().toMutableList()
+            val index = list.indexOfFirst { it.id == id }
+            if (index >= 0) {
+                list[index] = list[index].copy(displayName = name)
+                writeMetaLocked(list)
+                ok = true
+            }
+        }
+        ok
+    }
+
+    suspend fun delete(id: String): Boolean = withContext(Dispatchers.IO) {
+        var ok = false
+        mutex.withLock {
+            val list = readMetaLocked().toMutableList()
+            if (list.removeAll { it.id == id }) {
+                writeMetaLocked(list)
+                ok = true
+            }
+        }
+        if (ok) File(imageDir, "$id.enc").delete() else false
+    }
+
+    suspend fun loadBitmap(id: String, thumbnail: Boolean): Bitmap? = withContext(Dispatchers.IO) {
+        try {
+            val file = File(imageDir, "$id.enc")
+            if (!file.exists()) return@withContext null
+            val plain = crypto.decrypt(file.readBytes())
+            decodeSampled(plain, if (thumbnail) 240 else 2048)
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private fun queryDisplayName(uri: Uri): String? {
+        val projection = arrayOf(OpenableColumns.DISPLAY_NAME)
+        val cursor: android.database.Cursor? = context.contentResolver.query(
+            uri, projection, null, null, null
+        )
+        return cursor?.use {
+            val index = it.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (index >= 0 && it.moveToFirst()) it.getString(index) else null
+        }
+    }
+
+    /**
+     * 尝试删除 SAF 选中的原文件。部分提供者不允许删除，返回 false。
+     */
+    private fun deleteSource(uri: Uri): Boolean {
+        try {
+            context.contentResolver.takePersistableUriPermission(
+                uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            )
+        } catch (_: Exception) {
+            // 没有 WRITE 授权时忽略，继续尝试删除。
+        }
+
+        return try {
+            DocumentsContract.deleteDocument(context.contentResolver, uri)
+            true
+        } catch (_: Exception) {
+            try {
+                context.contentResolver.delete(uri, null, null) > 0
+            } catch (_: Exception) {
+                false
+            }
+        }
+    }
+
+    private fun decodeSampled(bytes: ByteArray, targetSize: Int): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+
+        var sample = 1
+        while (bounds.outWidth / sample > targetSize || bounds.outHeight / sample > targetSize) {
+            sample *= 2
+        }
+
+        val options = BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+    }
+
+    private fun readMetaLocked(): List<ImageMeta> {
+        if (!metaFile.exists()) return emptyList()
+        return try {
+            val text = metaFile.readText()
+            if (text.isBlank()) return emptyList()
+            val array = JSONArray(text)
+            (0 until array.length()).map { i ->
+                val obj = array.getJSONObject(i)
+                ImageMeta(
+                    id = obj.getString("id"),
+                    displayName = obj.getString("displayName"),
+                    mimeType = obj.optString("mimeType", "image/jpeg"),
+                    size = obj.optLong("size", 0L),
+                    addedAt = obj.optLong("addedAt", 0L)
+                )
+            }
+        } catch (e: Exception) {
+            // 元数据损坏时留一份现场，避免悄悄覆盖用户数据。
+            val backup = File(context.filesDir, "metadata.json.corrupt.${System.currentTimeMillis()}")
+            try { metaFile.renameTo(backup) } catch (_: Exception) { }
+            emptyList()
+        }
+    }
+
+    private fun writeMetaLocked(list: List<ImageMeta>) {
+        val array = JSONArray()
+        list.forEach { meta ->
+            array.put(
+                JSONObject().apply {
+                    put("id", meta.id)
+                    put("displayName", meta.displayName)
+                    put("mimeType", meta.mimeType)
+                    put("size", meta.size)
+                    put("addedAt", meta.addedAt)
+                }
+            )
+        }
+
+        val temp = File(context.filesDir, "metadata.json.tmp")
+        FileOutputStream(temp).use { out ->
+            out.write(array.toString().toByteArray(Charsets.UTF_8))
+            out.flush()
+            out.fd.sync()
+        }
+        if (!temp.renameTo(metaFile)) throw IllegalStateException("写入元数据失败")
+    }
+}

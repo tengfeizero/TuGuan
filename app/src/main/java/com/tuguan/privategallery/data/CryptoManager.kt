@@ -1,0 +1,67 @@
+package com.tuguan.privategallery.data
+
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+
+/**
+ * 用 Android Keystore 中的 AES-256-GCM 密钥加解密图片。
+ * 密文格式：[12 字节 IV][ ciphertext + 16 字节 GCM tag ]
+ * 明文只在内存中存在，不落盘。
+ */
+class CryptoManager {
+
+    private val keyAlias = "tuguan_image_key_v1"
+
+    private val keyStore: KeyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+
+    private val key: SecretKey = if (keyStore.containsAlias(keyAlias)) {
+        keyStore.getKey(keyAlias, null) as SecretKey
+    } else {
+        createKey()
+    }
+
+    private fun createKey(): SecretKey {
+        val spec = KeyGenParameterSpec.Builder(
+            keyAlias,
+            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+        )
+            .setKeySize(256)
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setRandomizedEncryptionRequired(true)
+            .build()
+
+        return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+            .apply { init(spec) }
+            .generateKey()
+    }
+
+    @Synchronized
+    fun encrypt(plain: ByteArray): ByteArray {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, key)
+        val iv = cipher.iv
+        val encrypted = cipher.doFinal(plain)
+        return iv + encrypted
+    }
+
+    @Synchronized
+    fun decrypt(data: ByteArray): ByteArray {
+        require(data.size >= IV_LENGTH + TAG_LENGTH) { "密文数据不完整" }
+        val iv = data.copyOfRange(0, IV_LENGTH)
+        val encrypted = data.copyOfRange(IV_LENGTH, data.size)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_LENGTH * 8, iv))
+        return cipher.doFinal(encrypted)
+    }
+
+    private companion object {
+        const val IV_LENGTH = 12
+        const val TAG_LENGTH = 16
+    }
+}

@@ -1,0 +1,468 @@
+package com.tuguan.privategallery.ui
+
+import android.graphics.Bitmap
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.filled.ArrowForward
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Slideshow
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExtendedFloatingActionButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TextField
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.tuguan.privategallery.data.ImageMeta
+import kotlinx.coroutines.delay
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun GalleryScreen(
+    vm: GalleryViewModel = viewModel(),
+    onLock: () -> Unit = {},
+    onOpenSecuritySettings: () -> Unit = {}
+) {
+    val images by vm.images.collectAsState()
+    val message by vm.message.collectAsState()
+
+    val importLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) vm.import(uris)
+    }
+
+    var pendingExport by remember { mutableStateOf<ImageMeta?>(null) }
+    val exportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("image/*")
+    ) { uri ->
+        if (uri != null) pendingExport?.let { vm.export(it.id, uri) }
+        pendingExport = null
+    }
+
+    var selectedIndex by remember { mutableStateOf(-1) }
+    var slideshowStart by remember { mutableStateOf<Int?>(null) }
+    var renameTarget by remember { mutableStateOf<ImageMeta?>(null) }
+    var renameText by remember { mutableStateOf("") }
+    var deleteTarget by remember { mutableStateOf<ImageMeta?>(null) }
+
+    val snackbarHostState = remember { SnackbarHostState() }
+    LaunchedEffect(message) {
+        message?.let {
+            snackbarHostState.showSnackbar(it)
+            vm.consumeMessage()
+        }
+    }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("图管") },
+                actions = {
+                    IconButton(onClick = onOpenSecuritySettings) {
+                        Icon(Icons.Filled.Settings, contentDescription = "安全设置")
+                    }
+                    IconButton(onClick = onLock) {
+                        Icon(Icons.Filled.Lock, contentDescription = "立即锁定")
+                    }
+                    if (images.isNotEmpty()) {
+                        IconButton(onClick = { slideshowStart = 0 }) {
+                            Icon(Icons.Filled.Slideshow, contentDescription = "幻灯片播放")
+                        }
+                    }
+                }
+            )
+        },
+        floatingActionButton = {
+            ExtendedFloatingActionButton(
+                onClick = { importLauncher.launch(arrayOf("image/*")) },
+                icon = { Icon(Icons.Filled.Add, contentDescription = null) },
+                text = { Text("导入图片") }
+            )
+        },
+        snackbarHost = { SnackbarHost(snackbarHostState) }
+    ) { padding ->
+        if (images.isEmpty()) {
+            EmptyState(modifier = Modifier.padding(padding))
+        } else {
+            LazyColumn(
+                modifier = Modifier.padding(padding),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                items(images.chunked(2)) { row ->
+                    Row(modifier = Modifier.padding(horizontal = 8.dp)) {
+                        row.forEach { meta ->
+                            ImageCard(
+                                modifier = Modifier.weight(1f),
+                                meta = meta,
+                                vm = vm,
+                                onClick = { selectedIndex = images.indexOf(meta) },
+                                onRename = {
+                                    renameTarget = meta
+                                    renameText = meta.displayName
+                                },
+                                onDelete = { deleteTarget = meta }
+                            )
+                        }
+                        if (row.size == 1) Spacer(modifier = Modifier.weight(1f))
+                    }
+                }
+            }
+        }
+    }
+
+    if (selectedIndex in images.indices) {
+        ImageViewerScreen(
+            images = images,
+            index = selectedIndex,
+            vm = vm,
+            onClose = { selectedIndex = -1 },
+            onIndexChange = { selectedIndex = it },
+            onSlideshow = { slideshowStart = selectedIndex },
+            onExport = { meta ->
+                pendingExport = meta
+                exportLauncher.launch(suggestedName(meta))
+            }
+        )
+    }
+
+    slideshowStart?.let { start ->
+        if (images.isNotEmpty()) {
+            SlideshowScreen(
+                images = images,
+                startIndex = start.coerceIn(images.indices),
+                vm = vm,
+                onExit = { slideshowStart = null }
+            )
+        }
+    }
+
+    renameTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { renameTarget = null },
+            title = { Text("重命名") },
+            text = {
+                TextField(
+                    value = renameText,
+                    onValueChange = { renameText = it },
+                    singleLine = true,
+                    label = { Text("显示名称") }
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    vm.rename(target.id, renameText)
+                    renameTarget = null
+                }) { Text("保存") }
+            },
+            dismissButton = {
+                TextButton(onClick = { renameTarget = null }) { Text("取消") }
+            }
+        )
+    }
+
+    deleteTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { deleteTarget = null },
+            title = { Text("删除图片") },
+            text = { Text("确定要从「图管」中删除「${target.displayName}」吗？此操作不可恢复。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    vm.delete(target.id)
+                    if (selectedIndex >= 0 && images.getOrNull(selectedIndex)?.id == target.id) {
+                        selectedIndex = -1
+                    }
+                    deleteTarget = null
+                }) { Text("删除") }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteTarget = null }) { Text("取消") }
+            }
+        )
+    }
+}
+
+@Composable
+private fun EmptyState(modifier: Modifier = Modifier) {
+    Column(
+        modifier = modifier.fillMaxSize(),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Icon(
+            Icons.Filled.Image,
+            contentDescription = null,
+            modifier = Modifier.height(64.dp),
+            tint = MaterialTheme.colorScheme.primary
+        )
+        Spacer(Modifier.height(16.dp))
+        Text("还没有私密图片", style = MaterialTheme.typography.titleMedium)
+        Spacer(Modifier.height(8.dp))
+        Text(
+            "点击右下角「导入图片」，导入后原文件会被清理，其他应用和相册就读不到了。",
+            style = MaterialTheme.typography.bodyMedium,
+            modifier = Modifier.padding(horizontal = 32.dp)
+        )
+    }
+}
+
+@Composable
+private fun ImageCard(
+    modifier: Modifier = Modifier,
+    meta: ImageMeta,
+    vm: GalleryViewModel,
+    onClick: () -> Unit,
+    onRename: () -> Unit,
+    onDelete: () -> Unit
+) {
+    var bitmap by remember { mutableStateOf<Bitmap?>(null) }
+    LaunchedEffect(meta.id) {
+        vm.loadBitmap(meta.id, thumbnail = true) { bitmap = it }
+    }
+
+    Card(
+        modifier = modifier
+            .padding(4.dp)
+            .clickable(onClick = onClick)
+    ) {
+        Column {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(120.dp)
+                    .clip(RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp))
+                    .background(MaterialTheme.colorScheme.surfaceVariant),
+                contentAlignment = Alignment.Center
+            ) {
+                bitmap?.let {
+                    Image(
+                        bitmap = it.asImageBitmap(),
+                        contentDescription = meta.displayName,
+                        modifier = Modifier.fillMaxSize(),
+                        contentScale = ContentScale.Crop
+                    )
+                } ?: Icon(Icons.Filled.Image, contentDescription = null)
+            }
+            Text(
+                text = meta.displayName,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                style = MaterialTheme.typography.bodyMedium
+            )
+            Row {
+                IconButton(onClick = onRename) {
+                    Icon(Icons.Filled.Edit, contentDescription = "重命名")
+                }
+                IconButton(onClick = onDelete) {
+                    Icon(Icons.Filled.Delete, contentDescription = "删除")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ImageViewerScreen(
+    images: List<ImageMeta>,
+    index: Int,
+    vm: GalleryViewModel,
+    onClose: () -> Unit,
+    onIndexChange: (Int) -> Unit,
+    onSlideshow: () -> Unit,
+    onExport: (ImageMeta) -> Unit
+) {
+    val meta = images[index]
+    var bitmap by remember { mutableStateOf<Bitmap?>(null) }
+    LaunchedEffect(meta.id) {
+        vm.loadBitmap(meta.id, thumbnail = false) { bitmap = it }
+    }
+
+    Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
+        bitmap?.let {
+            Image(
+                bitmap = it.asImageBitmap(),
+                contentDescription = meta.displayName,
+                modifier = Modifier.fillMaxSize(),
+                contentScale = ContentScale.Fit
+            )
+        }
+
+        Row(
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .padding(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            IconButton(onClick = onClose) {
+                Icon(Icons.Filled.ArrowBack, contentDescription = "返回", tint = Color.White)
+            }
+            Text(
+                text = "${index + 1}/${images.size}  ${meta.displayName}",
+                color = Color.White,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+        }
+
+        Row(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(16.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Button(onClick = { if (index > 0) onIndexChange(index - 1) }, enabled = index > 0) {
+                Text("上一张")
+            }
+            Button(onClick = onSlideshow) { Text("幻灯片") }
+            Button(onClick = { onExport(meta) }) { Text("导出") }
+            Button(
+                onClick = { if (index < images.lastIndex) onIndexChange(index + 1) },
+                enabled = index < images.lastIndex
+            ) {
+                Text("下一张")
+            }
+        }
+    }
+}
+
+@Composable
+private fun SlideshowScreen(
+    images: List<ImageMeta>,
+    startIndex: Int,
+    vm: GalleryViewModel,
+    onExit: () -> Unit
+) {
+    var index by remember { mutableStateOf(startIndex) }
+    var playing by remember { mutableStateOf(true) }
+    var showControls by remember { mutableStateOf(true) }
+
+    val meta = images[index.coerceIn(images.indices)]
+    var bitmap by remember { mutableStateOf<Bitmap?>(null) }
+    LaunchedEffect(meta.id) {
+        vm.loadBitmap(meta.id, thumbnail = false) { bitmap = it }
+    }
+
+    LaunchedEffect(index, playing) {
+        if (playing) {
+            delay(3000)
+            index = (index + 1) % images.size
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black)
+            .clickable { showControls = !showControls }
+    ) {
+        bitmap?.let {
+            Image(
+                bitmap = it.asImageBitmap(),
+                contentDescription = meta.displayName,
+                modifier = Modifier.fillMaxSize(),
+                contentScale = ContentScale.Fit
+            )
+        }
+
+        if (showControls) {
+            Row(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(onClick = onExit) {
+                    Icon(Icons.Filled.Close, contentDescription = "退出幻灯片", tint = Color.White)
+                }
+                Text(
+                    text = "${index + 1}/${images.size}  ${meta.displayName}",
+                    color = Color.White,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            Row(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(16.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(onClick = { index = (index - 1 + images.size) % images.size }) {
+                    Text("上一张")
+                }
+                Button(onClick = { playing = !playing }) {
+                    Icon(
+                        if (playing) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                        contentDescription = null
+                    )
+                    Spacer(Modifier.padding(4.dp))
+                    Text(if (playing) "暂停" else "播放")
+                }
+                Button(onClick = { index = (index + 1) % images.size }) {
+                    Text("下一张")
+                }
+            }
+        }
+    }
+}
+
+private fun suggestedName(meta: ImageMeta): String {
+    return if (meta.displayName.contains('.')) {
+        meta.displayName
+    } else {
+        "${meta.displayName}.jpg"
+    }
+}
