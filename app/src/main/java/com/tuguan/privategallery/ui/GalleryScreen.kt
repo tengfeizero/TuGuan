@@ -36,6 +36,7 @@ import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Settings
@@ -70,24 +71,42 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
-import com.tuguan.privategallery.data.ImageMeta
+import com.tuguan.privategallery.data.MediaKind
+import com.tuguan.privategallery.data.MediaMeta
+import com.tuguan.privategallery.data.formatDuration
 import com.tuguan.privategallery.ui.theme.WeChatColors
 import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+
+/** 列表筛选：音频与视频混在图片里看会很乱，所以给一排分段。 */
+private enum class GalleryFilter(val label: String) {
+    ALL("全部"),
+    IMAGE("图片"),
+    VIDEO("视频"),
+    AUDIO("音频");
+
+    fun accepts(kind: MediaKind): Boolean = when (this) {
+        ALL -> true
+        IMAGE -> kind == MediaKind.IMAGE
+        VIDEO -> kind == MediaKind.VIDEO
+        AUDIO -> kind == MediaKind.AUDIO
+    }
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -96,29 +115,58 @@ fun GalleryScreen(
     onLock: () -> Unit = {},
     onOpenSecuritySettings: () -> Unit = {}
 ) {
-    val images by vm.images.collectAsState()
+    val media by vm.media.collectAsState()
     val message by vm.message.collectAsState()
     val importing by vm.importing.collectAsState()
 
+    // 导入三选：图片、音频、视频。SAF 允许一次给多个 MIME
     val importLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
         if (uris.isNotEmpty()) vm.import(uris)
     }
+    val importMimeTypes = arrayOf("image/*", "audio/*", "video/*")
 
-    var pendingExport by remember { mutableStateOf<ImageMeta?>(null) }
-    val exportLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.CreateDocument("image/*")
-    ) { uri ->
-        if (uri != null) pendingExport?.let { vm.export(it.id, uri) }
+    var filter by remember { mutableStateOf(GalleryFilter.ALL) }
+    val visible = remember(media, filter) { media.filter { filter.accepts(it.kind) } }
+    // 查看页/播放页的上一张、下一张只在同类里走，避免在图片里翻到音频
+    val images = remember(media) { media.filter { it.kind == MediaKind.IMAGE } }
+    val videos = remember(media) { media.filter { it.kind == MediaKind.VIDEO } }
+    val audios = remember(media) { media.filter { it.kind == MediaKind.AUDIO } }
+
+    var opened by remember { mutableStateOf<MediaMeta?>(null) }
+    var pendingExport by remember { mutableStateOf<MediaMeta?>(null) }
+
+    fun finishExport(uri: android.net.Uri?) {
+        val meta = pendingExport
+        if (uri != null && meta != null) vm.export(meta.id, uri)
         pendingExport = null
     }
 
-    var selectedIndex by remember { mutableStateOf(-1) }
+    val exportImage = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("image/*")
+    ) { uri -> finishExport(uri) }
+    val exportAudio = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("audio/*")
+    ) { uri -> finishExport(uri) }
+    val exportVideo = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("video/*")
+    ) { uri -> finishExport(uri) }
+
+    fun startExport(meta: MediaMeta) {
+        pendingExport = meta
+        val name = meta.suggestedFileName()
+        when (meta.kind) {
+            MediaKind.IMAGE -> exportImage.launch(name)
+            MediaKind.AUDIO -> exportAudio.launch(name)
+            MediaKind.VIDEO -> exportVideo.launch(name)
+        }
+    }
+
     var slideshowStart by remember { mutableStateOf<Int?>(null) }
-    var renameTarget by remember { mutableStateOf<ImageMeta?>(null) }
+    var renameTarget by remember { mutableStateOf<MediaMeta?>(null) }
     var renameText by remember { mutableStateOf("") }
-    var deleteTarget by remember { mutableStateOf<ImageMeta?>(null) }
+    var deleteTarget by remember { mutableStateOf<MediaMeta?>(null) }
 
     val snackbarHostState = remember { SnackbarHostState() }
     LaunchedEffect(message) {
@@ -142,7 +190,11 @@ fun GalleryScreen(
                 actions = {
                     if (images.isNotEmpty()) {
                         IconButton(onClick = { slideshowStart = 0 }) {
-                            Icon(Icons.Filled.Slideshow, contentDescription = "幻灯片", modifier = Modifier.size(22.dp))
+                            Icon(
+                                Icons.Filled.Slideshow,
+                                contentDescription = "幻灯片",
+                                modifier = Modifier.size(22.dp)
+                            )
                         }
                     }
                     IconButton(onClick = onLock) {
@@ -156,44 +208,63 @@ fun GalleryScreen(
         },
         floatingActionButton = {
             FloatingActionButton(
-                onClick = { importLauncher.launch(arrayOf("image/*")) },
+                onClick = { importLauncher.launch(importMimeTypes) },
                 containerColor = WeChatColors.Green,
                 contentColor = Color.White
             ) {
-                Icon(Icons.Filled.Add, contentDescription = "导入图片")
+                Icon(Icons.Filled.Add, contentDescription = "导入")
             }
         },
         snackbarHost = { SnackbarHost(snackbarHostState) }
     ) { padding ->
-        if (images.isEmpty() && importing == null) {
-            EmptyState(
-                modifier = Modifier.padding(padding),
-                onImport = { importLauncher.launch(arrayOf("image/*")) }
-            )
-        } else {
-            Column(
-                modifier = Modifier
-                    .padding(padding)
-                    .fillMaxSize()
-            ) {
-                importing?.let { progress ->
-                    ImportProgressBanner(progress)
-                    Divider(color = WeChatColors.Divider, thickness = 0.5.dp)
+        Column(
+            modifier = Modifier
+                .padding(padding)
+                .fillMaxSize()
+        ) {
+            if (media.isNotEmpty()) {
+                FilterBar(
+                    current = filter,
+                    counts = mapOf(
+                        GalleryFilter.ALL to media.size,
+                        GalleryFilter.IMAGE to images.size,
+                        GalleryFilter.VIDEO to videos.size,
+                        GalleryFilter.AUDIO to audios.size
+                    ),
+                    onSelect = { filter = it }
+                )
+            }
+
+            importing?.let { progress ->
+                ImportProgressBanner(progress)
+            }
+            Divider(color = WeChatColors.Divider, thickness = 0.5.dp)
+
+            if (media.isEmpty() && importing == null) {
+                EmptyState(
+                    modifier = Modifier.fillMaxSize(),
+                    onImport = { importLauncher.launch(importMimeTypes) }
+                )
+            } else if (visible.isEmpty()) {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Text(
+                        text = "这个分类里还没有内容",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = WeChatColors.TextSecondary
+                    )
                 }
+            } else {
                 LazyColumn(modifier = Modifier.fillMaxSize()) {
-                    items(images, key = { it.id }) { meta ->
-                        ImageListItem(
+                    items(visible, key = { it.id }) { meta ->
+                        MediaListItem(
                             meta = meta,
                             vm = vm,
-                            onClick = { selectedIndex = images.indexOf(meta) },
+                            onClick = { opened = meta },
                             onRename = {
                                 renameTarget = meta
                                 renameText = meta.displayName
                             },
-                            onExport = {
-                                pendingExport = meta
-                                exportLauncher.launch(suggestedName(meta))
-                            },
+                            onExport = { startExport(meta) },
                             onDelete = { deleteTarget = meta }
                         )
                     }
@@ -202,19 +273,49 @@ fun GalleryScreen(
         }
     }
 
-    if (selectedIndex in images.indices) {
-        ImageViewerScreen(
-            images = images,
-            index = selectedIndex,
-            vm = vm,
-            onClose = { selectedIndex = -1 },
-            onIndexChange = { selectedIndex = it },
-            onSlideshow = { slideshowStart = selectedIndex },
-            onExport = { meta ->
-                pendingExport = meta
-                exportLauncher.launch(suggestedName(meta))
+    opened?.let { current ->
+        when (current.kind) {
+            MediaKind.IMAGE -> {
+                val listIndex = images.indexOfFirst { it.id == current.id }
+                if (listIndex >= 0) {
+                    ImageViewerScreen(
+                        images = images,
+                        index = listIndex,
+                        vm = vm,
+                        onClose = { opened = null },
+                        onIndexChange = { opened = images[it] },
+                        onSlideshow = { slideshowStart = listIndex },
+                        onExport = { startExport(it) }
+                    )
+                }
             }
-        )
+
+            MediaKind.VIDEO -> {
+                val listIndex = videos.indexOfFirst { it.id == current.id }
+                if (listIndex >= 0) {
+                    VideoPlayerScreen(
+                        items = videos,
+                        index = listIndex,
+                        vm = vm,
+                        onClose = { opened = null; vm.clearPlaybackResume() },
+                        onIndexChange = { opened = videos[it] }
+                    )
+                }
+            }
+
+            MediaKind.AUDIO -> {
+                val listIndex = audios.indexOfFirst { it.id == current.id }
+                if (listIndex >= 0) {
+                    AudioPlayerScreen(
+                        items = audios,
+                        index = listIndex,
+                        vm = vm,
+                        onClose = { opened = null; vm.clearPlaybackResume() },
+                        onIndexChange = { opened = audios[it] }
+                    )
+                }
+            }
+        }
     }
 
     slideshowStart?.let { start ->
@@ -273,9 +374,7 @@ fun GalleryScreen(
                 TextButton(
                     onClick = {
                         vm.delete(target.id)
-                        if (selectedIndex >= 0 && images.getOrNull(selectedIndex)?.id == target.id) {
-                            selectedIndex = -1
-                        }
+                        if (opened?.id == target.id) opened = null
                         deleteTarget = null
                     }
                 ) { Text("删除", color = WeChatColors.Red) }
@@ -286,6 +385,46 @@ fun GalleryScreen(
                 }
             }
         )
+    }
+}
+
+/** 微信式的分段筛选：选中项加粗变绿，底下一根短横线。 */
+@Composable
+private fun FilterBar(
+    current: GalleryFilter,
+    counts: Map<GalleryFilter, Int>,
+    onSelect: (GalleryFilter) -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(WeChatColors.Surface)
+            .padding(horizontal = 8.dp),
+        horizontalArrangement = Arrangement.SpaceEvenly
+    ) {
+        GalleryFilter.entries.forEach { item ->
+            val selected = item == current
+            Column(
+                modifier = Modifier
+                    .clickable { onSelect(item) }
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Text(
+                    text = "${item.label} ${counts[item] ?: 0}",
+                    color = if (selected) WeChatColors.Green else WeChatColors.TextSecondary,
+                    fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                Spacer(Modifier.height(3.dp))
+                Box(
+                    modifier = Modifier
+                        .height(2.dp)
+                        .width(18.dp)
+                        .background(if (selected) WeChatColors.Green else Color.Transparent)
+                )
+            }
+        }
     }
 }
 
@@ -303,21 +442,28 @@ private fun EmptyState(modifier: Modifier = Modifier, onImport: () -> Unit) {
             tint = WeChatColors.TextSecondary.copy(alpha = 0.5f)
         )
         Spacer(Modifier.height(16.dp))
-        Text("还没有图片", style = MaterialTheme.typography.bodyLarge, color = WeChatColors.TextSecondary)
+        Text("还没有内容", style = MaterialTheme.typography.bodyLarge, color = WeChatColors.TextSecondary)
+        Spacer(Modifier.height(6.dp))
+        Text(
+            "可以导入图片、音频和视频",
+            style = MaterialTheme.typography.bodySmall,
+            color = WeChatColors.TextSecondary
+        )
         Spacer(Modifier.height(20.dp))
         Button(
             onClick = onImport,
             colors = ButtonDefaults.buttonColors(containerColor = WeChatColors.Green)
-        ) { Text("导入图片") }
+        ) { Text("导入") }
     }
 }
 
 /**
  * 微信列表行：缩略图 + 名称/元信息，行内操作收进「更多」菜单。
+ * 视频缩略图带时长角标和播放三角，音频没有封面时用音符图标。
  */
 @Composable
-private fun ImageListItem(
-    meta: ImageMeta,
+private fun MediaListItem(
+    meta: MediaMeta,
     vm: GalleryViewModel,
     onClick: () -> Unit,
     onRename: () -> Unit,
@@ -353,14 +499,45 @@ private fun ImageListItem(
                         bitmap = it.asImageBitmap(),
                         contentDescription = meta.displayName,
                         modifier = Modifier.fillMaxSize(),
-                        contentScale = ContentScale.Fit
+                        contentScale = ContentScale.Crop
                     )
                 } ?: Icon(
-                    Icons.Filled.Image,
+                    when (meta.kind) {
+                        MediaKind.AUDIO -> Icons.Filled.MusicNote
+                        else -> Icons.Filled.Image
+                    },
                     contentDescription = null,
                     tint = WeChatColors.TextSecondary.copy(alpha = 0.5f),
                     modifier = Modifier.size(20.dp)
                 )
+
+                if (meta.isVideo) {
+                    // 视频角标：中间播放三角 + 右下时长
+                    Icon(
+                        Icons.Filled.PlayArrow,
+                        contentDescription = null,
+                        tint = Color.White.copy(alpha = 0.9f),
+                        modifier = Modifier
+                            .size(22.dp)
+                    )
+                    meta.durationMs.takeIf { it > 0 }?.let { ms ->
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(2.dp)
+                                .clip(RoundedCornerShape(2.dp))
+                                .background(Color.Black.copy(alpha = 0.55f))
+                                .padding(horizontal = 3.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = formatDuration(ms),
+                                color = Color.White,
+                                style = MaterialTheme.typography.labelSmall
+                            )
+                        }
+                    }
+                }
             }
 
             Spacer(Modifier.width(12.dp))
@@ -393,18 +570,27 @@ private fun ImageListItem(
                 DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
                     DropdownMenuItem(
                         text = { Text("重命名") },
-                        leadingIcon = { Icon(Icons.Filled.Edit, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                        leadingIcon = {
+                            Icon(Icons.Filled.Edit, contentDescription = null, modifier = Modifier.size(18.dp))
+                        },
                         onClick = { menuOpen = false; onRename() }
                     )
                     DropdownMenuItem(
                         text = { Text("导出") },
-                        leadingIcon = { Icon(Icons.Filled.FileDownload, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                        leadingIcon = {
+                            Icon(Icons.Filled.FileDownload, contentDescription = null, modifier = Modifier.size(18.dp))
+                        },
                         onClick = { menuOpen = false; onExport() }
                     )
                     DropdownMenuItem(
                         text = { Text("删除", color = WeChatColors.Red) },
                         leadingIcon = {
-                            Icon(Icons.Filled.Delete, contentDescription = null, tint = WeChatColors.Red, modifier = Modifier.size(18.dp))
+                            Icon(
+                                Icons.Filled.Delete,
+                                contentDescription = null,
+                                tint = WeChatColors.Red,
+                                modifier = Modifier.size(18.dp)
+                            )
                         },
                         onClick = { menuOpen = false; onDelete() }
                     )
@@ -419,14 +605,15 @@ private fun ImageListItem(
     }
 }
 
-private fun metaInfo(meta: ImageMeta): String {
+private fun metaInfo(meta: MediaMeta): String {
     val date = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(meta.addedAt))
     val kb = meta.size / 1024.0
     val size = if (kb >= 1024) "%.1fM".format(kb / 1024) else "%.0fK".format(kb)
-    return "$size · $date"
+    val duration = formatDuration(meta.durationMs)
+    return if (duration.isEmpty()) "$size · $date" else "$size · $duration · $date"
 }
 
-/** 导入进行中的细进度条，逐张推进，列表同步长出新条目。 */
+/** 导入进行中的细进度条，逐条推进，列表同步长出新条目。 */
 @Composable
 private fun ImportProgressBanner(progress: ImportingState) {
     val fraction = (progress.done.toFloat() / progress.total.coerceAtLeast(1)).coerceIn(0f, 1f)
@@ -469,18 +656,18 @@ private fun ImportProgressBanner(progress: ImportingState) {
 
 @Composable
 private fun ImageViewerScreen(
-    images: List<ImageMeta>,
+    images: List<MediaMeta>,
     index: Int,
     vm: GalleryViewModel,
     onClose: () -> Unit,
     onIndexChange: (Int) -> Unit,
     onSlideshow: () -> Unit,
-    onExport: (ImageMeta) -> Unit
+    onExport: (MediaMeta) -> Unit
 ) {
     val meta = images[index]
     val density = LocalDensity.current
 
-    // 图库网格的缩略图已有缓存，秒出；预览一次解密送达；1:1 全图放大后才解码。
+    // 图库列表的缩略图已有缓存，秒出；预览一次解密送达；1:1 全图放大后才解码。
     var thumb by remember(meta.id) { mutableStateOf<Bitmap?>(null) }
     var preview by remember(meta.id) { mutableStateOf<Bitmap?>(null) }
     var bitmap by remember(meta.id) { mutableStateOf<Bitmap?>(null) }
@@ -647,7 +834,12 @@ private fun ImageViewerScreen(
             verticalAlignment = Alignment.CenterVertically
         ) {
             IconButton(onClick = onClose) {
-                Icon(Icons.Filled.ArrowBack, contentDescription = "返回", tint = Color.White, modifier = Modifier.size(22.dp))
+                Icon(
+                    Icons.Filled.ArrowBack,
+                    contentDescription = "返回",
+                    tint = Color.White,
+                    modifier = Modifier.size(22.dp)
+                )
             }
             Text(
                 text = "${index + 1}/${images.size}  ${meta.displayName}",
@@ -679,10 +871,20 @@ private fun ImageViewerScreen(
                 )
             }
             IconButton(onClick = onSlideshow) {
-                Icon(Icons.Filled.Slideshow, contentDescription = "幻灯片", tint = Color.White, modifier = Modifier.size(22.dp))
+                Icon(
+                    Icons.Filled.Slideshow,
+                    contentDescription = "幻灯片",
+                    tint = Color.White,
+                    modifier = Modifier.size(22.dp)
+                )
             }
             IconButton(onClick = { onExport(meta) }) {
-                Icon(Icons.Filled.FileDownload, contentDescription = "导出", tint = Color.White, modifier = Modifier.size(22.dp))
+                Icon(
+                    Icons.Filled.FileDownload,
+                    contentDescription = "导出",
+                    tint = Color.White,
+                    modifier = Modifier.size(22.dp)
+                )
             }
             IconButton(
                 onClick = { if (index < images.lastIndex) onIndexChange(index + 1) },
@@ -700,7 +902,7 @@ private fun ImageViewerScreen(
 
 @Composable
 private fun SlideshowScreen(
-    images: List<ImageMeta>,
+    images: List<MediaMeta>,
     startIndex: Int,
     vm: GalleryViewModel,
     onExit: () -> Unit
@@ -759,7 +961,12 @@ private fun SlideshowScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 IconButton(onClick = onExit) {
-                    Icon(Icons.Filled.Close, contentDescription = "退出", tint = Color.White, modifier = Modifier.size(22.dp))
+                    Icon(
+                        Icons.Filled.Close,
+                        contentDescription = "退出",
+                        tint = Color.White,
+                        modifier = Modifier.size(22.dp)
+                    )
                 }
                 Text(
                     text = "${safeIndex + 1}/${images.size}  ${meta.displayName}",
@@ -781,7 +988,12 @@ private fun SlideshowScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 IconButton(onClick = { index = (index - 1 + images.size) % images.size }) {
-                    Icon(Icons.Filled.ArrowBack, contentDescription = "上一张", tint = Color.White, modifier = Modifier.size(22.dp))
+                    Icon(
+                        Icons.Filled.ArrowBack,
+                        contentDescription = "上一张",
+                        tint = Color.White,
+                        modifier = Modifier.size(22.dp)
+                    )
                 }
                 IconButton(onClick = { playing = !playing }) {
                     Icon(
@@ -792,17 +1004,14 @@ private fun SlideshowScreen(
                     )
                 }
                 IconButton(onClick = { index = (index + 1) % images.size }) {
-                    Icon(Icons.Filled.ArrowForward, contentDescription = "下一张", tint = Color.White, modifier = Modifier.size(22.dp))
+                    Icon(
+                        Icons.Filled.ArrowForward,
+                        contentDescription = "下一张",
+                        tint = Color.White,
+                        modifier = Modifier.size(22.dp)
+                    )
                 }
             }
         }
-    }
-}
-
-private fun suggestedName(meta: ImageMeta): String {
-    return if (meta.displayName.contains('.')) {
-        meta.displayName
-    } else {
-        "${meta.displayName}.jpg"
     }
 }

@@ -66,6 +66,19 @@ object KeyVault {
         SecretKeySpec(raw.copyOf(), "AES")
     }
 
+    /**
+     * 取一份 DEK 明文的独立副本，供播放期间使用。
+     *
+     * 与 [dataKey] 的区别：返回的是可清零的原始字节，调用方（[DecryptingMediaSource]）
+     * 在关闭时负责 `fill(0)`。播放器对象不适合长期持有 [SecretKey]，因为它的内部字节没法清。
+     */
+    fun dekCopy(): ByteArray = synchronized(this) {
+        (rawDek ?: loadOrCreate().also { rawDek = it }).copyOf()
+    }
+
+    /** 内存里是否还持有 DEK。锁屏 / 退后台清零后返回 false，播放器据此立刻停止。 */
+    fun hasMemoryKey(): Boolean = rawDek != null
+
     /** 锁屏 / 退到后台时调用：把内存里的 DEK 清零，下次用到再向 Keystore 解包。 */
     fun clearMemory() {
         synchronized(this) {

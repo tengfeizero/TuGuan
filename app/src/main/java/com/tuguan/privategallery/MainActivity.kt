@@ -1,6 +1,7 @@
 package com.tuguan.privategallery
 
 import android.os.Bundle
+import android.view.WindowManager
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -26,6 +27,9 @@ private enum class Destination { SETUP, UNLOCK, CONTENT }
 class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // 防截屏 / 录屏：FLAG_SECURE 让系统把本窗口内容从截图、录屏、最近任务缩略图里排除，
+        // 也能挡住通过无障碍/镜像工具抓屏。桌面端用的是 SetWindowDisplayAffinity，同一个思路。
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         setContent {
             TuGuanTheme {
                 AppRoot()

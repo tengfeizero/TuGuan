@@ -23,27 +23,31 @@ data class ImportResult(
     val imported: Int,
     val sourceDeleted: Int,
     val sourceNotDeleted: Int,
-    val failed: Int
+    val failed: Int,
+    /** 被拒绝的原因（编码不受支持等），给用户一句人话。 */
+    val rejected: List<String> = emptyList()
 )
 
 /**
- * 图片仓库。
+ * 私密媒体仓库：图片、音频、视频统一走一套信封加密存储。
  *
- * 存储方案是**信封加密**：图片本体用 32 字节的 DEK 做 AES-256-GCM，DEK 本身由
- * Android Keystore 里的 KEK 包裹（见 [KeyVault]）。这样 data 目录被整包拷走也只是密文，
- * 而没有 Keystore（TEE）里的 KEK 就解不开；同时大文件加解密都在本进程用 AES 指令完成，
- * 4MB 只需几十毫秒，不像直接把大文件交给 Keystore 那样要跨进程搬运、动辄数秒。
+ * 存储方案：媒体本体用 32 字节的 DEK 做 AES-256-GCM，DEK 本身由 Android Keystore 里的
+ * KEK 包裹（见 [KeyVault]）。data 目录被整包拷走只是密文，没有 TEE 里的 KEK 就解不开。
+ *
+ * 文件格式是 [Container] 的 `TG02` 分块容器：播放器能按偏移只解一块，
+ * 所以音视频不必先解密到临时文件，磁盘上自始至终只有密文。
  *
  * 目录结构：
- * - `files/images/<id>.img`  原图（信封加密）
- * - `files/thumbs/<id>.jpg`  列表缩略图 240px（信封加密）
- * - `files/previews/<id>.jpg` 查看用预览 2048px（信封加密，首次查看时生成）
+ * - `files/images/<id>.img`  媒体本体（`TG02` 密文，历史图片可能是 `TG01`）
+ * - `files/thumbs/<id>.jpg`  列表缩略图 240px（密文，内容为 JPEG）：
+ *   图片是降采样图，视频是首帧，音频是内嵌封面（没有则为空、显示音符）
+ * - `files/previews/<id>.jpg` 图片查看用预览 2048px（密文，首次查看时生成）
  * - `files/keys/dek.wrapped` KEK 包裹后的 DEK
- * - `files/metadata.json`    索引与显示名
+ * - `files/metadata.json`    索引、显示名、类型与时长
  *
  * 旧版本遗留的 `<id>.enc`（Keystore 直加密）与 `<id>.img`（明文）由 [migrate] 自动转换。
  */
-class ImageRepository(private val context: Context) {
+class MediaRepository(private val context: Context) {
 
     // 仅用于迁移旧版「Keystore 直加密」文件
     private val legacyCrypto = CryptoManager()
@@ -80,7 +84,7 @@ class ImageRepository(private val context: Context) {
     private fun legacyThumbFile(id: String) = File(thumbDir, "$id.enc")
     private fun previewFile(id: String) = File(previewDir, "$id.jpg")
 
-    suspend fun getAll(): List<ImageMeta> = withContext(Dispatchers.IO) {
+    suspend fun getAll(): List<MediaMeta> = withContext(Dispatchers.IO) {
         val list = mutex.withLock { readMetaLocked() }
         list.forEach { meta ->
             if (meta.width > 0 && meta.height > 0) dimCache[meta.id] = meta.width to meta.height
@@ -91,7 +95,7 @@ class ImageRepository(private val context: Context) {
     // ---------------------------------------------------------------- 迁移
 
     /**
-     * 把历史版本的文件统一成信封加密格式。全部在后台跑，失败的文件保留原样下次再试。
+     * 把历史版本的文件统一成当前容器格式。全部在后台跑，失败的文件保留原样下次再试。
      *
      * 三种来源：
      * 1. `<id>.enc`  Keystore 直加密（最早的版本）-> 解密后重新用 DEK 加密
@@ -139,7 +143,7 @@ class ImageRepository(private val context: Context) {
         val legacyImages = imageDir.listFiles { f -> f.name.endsWith(".enc") } ?: emptyArray()
         legacyImages.forEachIndexed { index, enc ->
             val id = enc.name.removeSuffix(".enc")
-            onProgress?.invoke("正在转换旧图片 ${index + 1}/${legacyImages.size}")
+            onProgress?.invoke("正在转换旧文件 ${index + 1}/${legacyImages.size}")
             try {
                 val plain = legacyCrypto.decrypt(enc.readBytes())
                 val dims = boundsOf(plain)
@@ -157,7 +161,7 @@ class ImageRepository(private val context: Context) {
         } ?: emptyArray()
         plainImages.forEachIndexed { index, plain ->
             val id = plain.name.removeSuffix(".img")
-            onProgress?.invoke("正在加密旧图片 ${index + 1}/${plainImages.size}")
+            onProgress?.invoke("正在加密旧文件 ${index + 1}/${plainImages.size}")
             try {
                 boundsOf(plain)?.let { dimUpdates[id] = it }
                 val staged = File(imageDir, "$id.reenc")
@@ -205,7 +209,7 @@ class ImageRepository(private val context: Context) {
     /**
      * 用已加密完成的 [staged] 替换原文件 [original]：
      * 先把旧文件改名成 `.old`，新文件就位后才删备份。任一步失败都回滚，
-     * 不会出现「旧的已经删了、新的又没到位」这种丢图状态。
+     * 不会出现「旧的已经删了、新的又没到位」这种丢文件状态。
      */
     private fun swapIn(original: File, staged: File): Boolean {
         val backup = File(original.parentFile, original.name + ".old")
@@ -222,18 +226,22 @@ class ImageRepository(private val context: Context) {
     // ---------------------------------------------------------------- 导入
 
     /**
-     * 导入：先把源文件流式落到临时文件，再流式加密成 `<id>.img`，
-     * 然后用这份临时明文生成缩略图、读出原始尺寸，最后删掉临时明文。
+     * 导入：先把源文件流式落到临时文件（探测与抽帧都要可随机读的明文），
+     * 确认这台设备能解之后再流式加密成 `TG02`，最后删掉临时明文。
+     *
+     * 顺序有意为之：**先判断能不能播，再决定收不收**。
+     * 否则会出现「导入成功但黑屏」，用户还得自己进图管删掉。
      * 只有全部成功后才删除用户的原文件。
      */
-    suspend fun importPhotos(
+    suspend fun importMedia(
         uris: List<Uri>,
-        onProgress: (done: Int, total: Int, imported: ImageMeta?) -> Unit = { _, _, _ -> }
+        onProgress: (done: Int, total: Int, meta: MediaMeta?) -> Unit = { _, _, _ -> }
     ): ImportResult = withContext(Dispatchers.IO) {
         var imported = 0
         var deleted = 0
         var notDeleted = 0
         var failed = 0
+        val rejected = mutableListOf<String>()
         val total = uris.size
 
         val key = try {
@@ -249,10 +257,12 @@ class ImageRepository(private val context: Context) {
         for ((index, uri) in uris.withIndex()) {
             var tempFile: File? = null
             var assignedId: String? = null
-            var meta: ImageMeta? = null
+            var meta: MediaMeta? = null
             try {
-                val displayName = queryDisplayName(uri) ?: "图片_${System.currentTimeMillis()}.jpg"
-                val mimeType = context.contentResolver.getType(uri) ?: "image/jpeg"
+                val displayName = queryDisplayName(uri) ?: "媒体_${System.currentTimeMillis()}"
+                val mimeType = context.contentResolver.getType(uri) ?: "application/octet-stream"
+                val kind = MediaProbe.kindOf(mimeType, displayName)
+                    ?: throw UnsupportedMediaException("不认识的文件类型：$displayName")
                 val id = UUID.randomUUID().toString()
                 assignedId = id
 
@@ -264,43 +274,50 @@ class ImageRepository(private val context: Context) {
                         out.flush()
                         out.fd.sync()
                     }
-                } ?: throw IllegalArgumentException("无法读取该图片")
+                } ?: throw IllegalArgumentException("无法读取该文件")
 
-                if (tmp.length() == 0L) throw IllegalArgumentException("图片内容为空")
-                val size = tmp.length()
+                if (tmp.length() == 0L) throw IllegalArgumentException("文件内容为空")
+                val plainSize = tmp.length()
 
-                // 加密原图（流式，内存占用恒定）
+                // 先探测：解不了的编码在这里就被拦下，不会写进加密库
+                MediaProbe.ensureDecodable(tmp, kind)
+                val probe = MediaProbe.probe(tmp, kind, THUMB_SIZE)
+
+                // 流式加密（内存占用恒定），成功后明文只剩这几十毫秒的生命
                 EnvelopeCrypto.encryptFileToFile(key, tmp, imageFile(id))
-
-                // 明文还在这里：顺手拿尺寸、生成缩略图，然后立刻删掉
-                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                BitmapFactory.decodeFile(tmp.absolutePath, bounds)
-                val w = bounds.outWidth
-                val h = bounds.outHeight
-                decodeSampledFile(tmp, THUMB_SIZE)?.let { saveThumb(id, it) }
+                probe.thumbnail?.let { saveThumb(id, it) }
                 tmp.delete()
                 tempFile = null
 
-                val newMeta = ImageMeta(
+                val newMeta = MediaMeta(
                     id = id,
                     displayName = displayName,
                     mimeType = mimeType,
-                    size = size,
+                    kind = kind,
+                    size = plainSize,
                     addedAt = System.currentTimeMillis(),
-                    width = maxOf(w, 0),
-                    height = maxOf(h, 0)
+                    width = maxOf(probe.width, 0),
+                    height = maxOf(probe.height, 0),
+                    durationMs = probe.durationMs
                 )
                 mutex.withLock {
                     val list = readMetaLocked().toMutableList()
                     list.add(newMeta)
                     writeMetaLocked(list)
                 }
-                if (w > 0 && h > 0) dimCache[id] = w to h
+                if (newMeta.width > 0 && newMeta.height > 0) {
+                    dimCache[id] = newMeta.width to newMeta.height
+                }
                 meta = newMeta
                 imported++
 
-                // 确认落盘成功后才删除原文件，避免丢照片
+                // 确认落盘成功后才删除原文件，避免丢数据
                 if (deleteSource(uri)) deleted++ else notDeleted++
+            } catch (e: UnsupportedMediaException) {
+                failed++
+                rejected.add(e.message ?: "不支持的文件")
+                tempFile?.delete()
+                assignedId?.let { imageFile(it).delete() }
             } catch (e: Exception) {
                 failed++
                 tempFile?.delete()
@@ -310,18 +327,38 @@ class ImageRepository(private val context: Context) {
             onProgress(index + 1, total, meta)
         }
 
-        ImportResult(imported, deleted, notDeleted, failed)
+        ImportResult(imported, deleted, notDeleted, failed, rejected)
     }
 
     // ---------------------------------------------------------------- 导出 / 改名 / 删除
 
+    /**
+     * 导出：按块流式解密写出。
+     *
+     * 以前是「整包解密成 ByteArray 再写」，对图片没问题，但视频动辄几百 MB 会直接 OOM，
+     * 所以这里改成逐块写，内存占用与文件大小无关。
+     */
     suspend fun export(id: String, target: Uri): Boolean = withContext(Dispatchers.IO) {
         try {
-            val plain = readOriginalBytes(id) ?: return@withContext false
+            val key = KeyVault.dataKey()
             val out = context.contentResolver.openOutputStream(target) ?: return@withContext false
-            out.use {
-                it.write(plain)
-                it.flush()
+            out.use { sink ->
+                val file = imageFile(id)
+                val header = Container.readHeader(file)
+                if (header != null) {
+                    Container.Reader(file, key, header).use { reader ->
+                        for (block in 0 until header.blockCount) {
+                            sink.write(reader.readBlock(block))
+                        }
+                    }
+                } else if (file.exists()) {
+                    sink.write(file.readBytes())
+                } else {
+                    val legacy = legacyImageFile(id)
+                    if (!legacy.exists()) return@withContext false
+                    sink.write(legacyCrypto.decrypt(legacy.readBytes()))
+                }
+                sink.flush()
             }
             true
         } catch (e: Exception) {
@@ -377,7 +414,7 @@ class ImageRepository(private val context: Context) {
 
     // ---------------------------------------------------------------- 读取
 
-    /** 列表缩略图：解的是几百 KB 的加密缩略图，不碰原图。 */
+    /** 列表缩略图：解的是几百 KB 的加密缩略图，不碰原文件。 */
     suspend fun loadBitmap(id: String, thumbnail: Boolean): Bitmap? = withContext(Dispatchers.IO) {
         val key = if (thumbnail) "thumb:$id" else "fit:$id"
         synchronized(bitmapCache) { bitmapCache.get(key) }?.let { return@withContext it }
@@ -407,7 +444,7 @@ class ImageRepository(private val context: Context) {
         return null
     }
 
-    /** 缩略图缺失时从原图现解一张并落盘，只发生一次。 */
+    /** 缩略图缺失时从原文件现解一张并落盘，只发生一次（只对图片有意义）。 */
     private fun buildThumb(id: String): Bitmap? {
         val plain = readOriginalBytes(id) ?: return null
         val bitmap = decodeSampled(plain, THUMB_SIZE) ?: return null
@@ -461,6 +498,26 @@ class ImageRepository(private val context: Context) {
 
         val prepared = withContext(Dispatchers.IO) { buildPreview(id) } ?: return
         withContext(Dispatchers.Main) { onPreview(prepared.first, prepared.second, prepared.third) }
+    }
+
+    /**
+     * 打开播放数据源：返回一个「按偏移解密」的 [DecryptingMediaSource]，
+     * 交给 `MediaPlayer.setDataSource`。磁盘上不会出现明文临时文件。
+     *
+     * 只支持 `TG02`：旧版 `TG01` 是整文件一个 tag，没法随机读，播放不了。
+     */
+    suspend fun openPlaybackSource(id: String): DecryptingMediaSource? = withContext(Dispatchers.IO) {
+        try {
+            val file = imageFile(id)
+            val header = Container.readHeader(file) ?: return@withContext null
+            KeyVault.init(context)
+            DecryptingMediaSource(file, KeyVault.dekCopy(), header)
+        } catch (e: KeyUnavailableException) {
+            keyProblem = e.message
+            null
+        } catch (_: Exception) {
+            null
+        }
     }
 
     /** 组装查看页预览：优先解预览小文件，尺寸未知时才解密原图。 */
@@ -527,7 +584,7 @@ class ImageRepository(private val context: Context) {
 
     // ---------------------------------------------------------------- 字节读取
 
-    /** 读出原图明文：兼容信封加密、旧版明文、旧版 Keystore 密文三种形态。 */
+    /** 读出原文件明文：兼容 `TG02`、`TG01`、旧版明文、旧版 Keystore 密文四种形态。 */
     private fun readOriginalBytes(id: String): ByteArray? {
         val key = try {
             KeyVault.dataKey()
@@ -667,29 +724,6 @@ class ImageRepository(private val context: Context) {
         }
     }
 
-    private fun decodeSampledFile(file: File, targetSize: Int): Bitmap? {
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeFile(file.absolutePath, bounds)
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
-
-        var sample = 1
-        if (targetSize > 0) {
-            while (bounds.outWidth / sample > targetSize || bounds.outHeight / sample > targetSize) {
-                sample *= 2
-            }
-        }
-        val options = BitmapFactory.Options().apply {
-            inSampleSize = sample
-            inScaled = false
-            inPreferredConfig = Bitmap.Config.ARGB_8888
-        }
-        return try {
-            BitmapFactory.decodeFile(file.absolutePath, options)
-        } catch (_: OutOfMemoryError) {
-            null
-        }
-    }
-
     /** 锁屏 / 退到后台时调用：丢掉所有已解码的位图。 */
     fun purgeSessionMemory() {
         synchronized(bitmapCache) { bitmapCache.evictAll() }
@@ -733,7 +767,7 @@ class ImageRepository(private val context: Context) {
 
     // ---------------------------------------------------------------- 元数据
 
-    private fun readMetaLocked(): List<ImageMeta> {
+    private fun readMetaLocked(): List<MediaMeta> {
         if (!metaFile.exists()) return emptyList()
         return try {
             val text = metaFile.readText()
@@ -741,14 +775,21 @@ class ImageRepository(private val context: Context) {
             val array = JSONArray(text)
             (0 until array.length()).map { i ->
                 val obj = array.getJSONObject(i)
-                ImageMeta(
+                val mime = obj.optString("mimeType", "image/jpeg")
+                val kind = obj.optString("kind", "").takeIf { it.isNotEmpty() }
+                    ?.let { MediaKind.fromName(it) }
+                    ?: MediaKind.fromMime(mime)
+                    ?: MediaKind.IMAGE
+                MediaMeta(
                     id = obj.getString("id"),
                     displayName = obj.getString("displayName"),
-                    mimeType = obj.optString("mimeType", "image/jpeg"),
+                    mimeType = mime,
+                    kind = kind,
                     size = obj.optLong("size", 0L),
                     addedAt = obj.optLong("addedAt", 0L),
                     width = obj.optInt("width", 0),
-                    height = obj.optInt("height", 0)
+                    height = obj.optInt("height", 0),
+                    durationMs = obj.optLong("durationMs", 0L)
                 )
             }
         } catch (e: Exception) {
@@ -759,7 +800,7 @@ class ImageRepository(private val context: Context) {
         }
     }
 
-    private fun writeMetaLocked(list: List<ImageMeta>) {
+    private fun writeMetaLocked(list: List<MediaMeta>) {
         val array = JSONArray()
         list.forEach { meta ->
             array.put(
@@ -767,10 +808,12 @@ class ImageRepository(private val context: Context) {
                     put("id", meta.id)
                     put("displayName", meta.displayName)
                     put("mimeType", meta.mimeType)
+                    put("kind", meta.kind.name)
                     put("size", meta.size)
                     put("addedAt", meta.addedAt)
                     put("width", meta.width)
                     put("height", meta.height)
+                    put("durationMs", meta.durationMs)
                 }
             )
         }

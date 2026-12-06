@@ -3,8 +3,8 @@ package com.tuguan.privategallery.data
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
-import java.io.FileOutputStream
 import java.io.InputStream
+import java.io.OutputStream
 import javax.crypto.Cipher
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
@@ -12,9 +12,14 @@ import javax.crypto.spec.GCMParameterSpec
 /**
  * 文件级 AES-256-GCM，用 [KeyVault] 的 DEK 做实际加解密。
  *
- * 文件布局：`"TG01"` + 12 字节 IV + 密文（末尾 16 字节 GCM tag）。
- * 前缀固定魔数，用来区分「信封加密文件」与旧版的明文文件 / 旧版 Keystore 密文，
- * 迁移时据此判断，不必额外记录状态。
+ * **写入一律用 [Container] 的 `TG02` 分块格式**：播放器要随机访问，只有分块才能只解一段。
+ *
+ * 读取兼容两种格式：
+ * - `TG02`（当前）：分块、可随机读，交给 [Container]；
+ * - `TG01`（旧版）：`"TG01"` + 12 字节 IV + 整段密文（末尾 16 字节 tag）。开发阶段不再
+ *   生成这种文件，但保留读取分支，免得早先导入的图片打不开。
+ *
+ * 两种格式的魔数不同，据此判断即可，不必额外记录状态。
  */
 object EnvelopeCrypto {
 
@@ -24,63 +29,55 @@ object EnvelopeCrypto {
     private const val TAG_LENGTH = 16
     private const val BUFFER = 128 * 1024
 
-    /** ASCII "TG01" */
-    private val MAGIC = byteArrayOf(0x54, 0x47, 0x30, 0x31)
+    /** ASCII "TG01"，旧版整文件 GCM */
+    private val MAGIC_V1 = byteArrayOf(0x54, 0x47, 0x30, 0x31)
 
-    private val HEADER = MAGIC.size + IV_LENGTH
+    private const val HEADER_V1 = 4 + IV_LENGTH
 
-    /** 判断文件是否为信封加密格式：长度够且魔数匹配。 */
+    /** 判断文件是否为加密容器：`TG01` 或 `TG02` 都算。 */
     fun isEnvelope(file: File): Boolean {
-        if (!file.isFile || file.length() < (HEADER + TAG_LENGTH).toLong()) return false
+        if (!file.isFile || file.length() < 4) return false
         return try {
             FileInputStream(file).use { input ->
-                val head = ByteArray(MAGIC.size)
-                if (input.read(head) != MAGIC.size) return false
-                head.contentEquals(MAGIC)
+                val head = ByteArray(4)
+                if (input.read(head) != 4) return false
+                head.contentEquals(MAGIC_V1) || Container.isV2(file)
             }
         } catch (_: Exception) {
             false
         }
     }
 
-    fun encryptBytes(key: SecretKey, plain: ByteArray): ByteArray {
-        val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.ENCRYPT_MODE, key)
-        val iv = cipher.iv
-        val body = cipher.doFinal(plain)
-        val out = ByteArray(MAGIC.size + IV_LENGTH + body.size)
-        System.arraycopy(MAGIC, 0, out, 0, MAGIC.size)
-        System.arraycopy(iv, 0, out, MAGIC.size, IV_LENGTH)
-        System.arraycopy(body, 0, out, MAGIC.size + IV_LENGTH, body.size)
-        return out
+    fun encryptBytes(key: SecretKey, plain: ByteArray): ByteArray =
+        Container.encryptBytes(key, plain)
+
+    /** 解密任意一种格式的完整密文。 */
+    fun decryptBytes(key: SecretKey, data: ByteArray): ByteArray {
+        if (data.size >= 4 && data.copyOfRange(0, 4).contentEquals(MAGIC_V1)) {
+            return decryptV1(key, data)
+        }
+        return Container.decryptBytes(key, data)
     }
 
-    fun decryptBytes(key: SecretKey, data: ByteArray): ByteArray {
-        if (data.size < HEADER + TAG_LENGTH) throw IllegalArgumentException("密文长度异常")
-        if (!data.copyOfRange(0, MAGIC.size).contentEquals(MAGIC)) {
-            throw IllegalArgumentException("不是信封加密格式")
-        }
+    private fun decryptV1(key: SecretKey, data: ByteArray): ByteArray {
+        if (data.size < HEADER_V1 + TAG_LENGTH) throw IllegalArgumentException("密文长度异常")
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(
             Cipher.DECRYPT_MODE, key,
-            GCMParameterSpec(GCM_TAG_BITS, data, MAGIC.size, IV_LENGTH)
+            GCMParameterSpec(GCM_TAG_BITS, data, MAGIC_V1.size, IV_LENGTH)
         )
-        return cipher.doFinal(data, HEADER, data.size - HEADER)
+        return cipher.doFinal(data, HEADER_V1, data.size - HEADER_V1)
     }
 
     /** 解密整个文件到内存（解码位图必须拿到完整明文）。 */
-    fun decryptFile(key: SecretKey, file: File): ByteArray =
-        decryptBytes(key, file.readBytes())
+    fun decryptFile(key: SecretKey, file: File): ByteArray {
+        val header = Container.readHeader(file) ?: return decryptBytes(key, file.readBytes())
+        return Container.decryptWhole(key, file, header)
+    }
 
     /** 把内存中的明文加密写成文件（先写 .part 再原子改名）。 */
     fun encryptBytesToFile(key: SecretKey, plain: ByteArray, target: File) {
-        writeAtomically(target) { out ->
-            val cipher = Cipher.getInstance(TRANSFORMATION)
-            cipher.init(Cipher.ENCRYPT_MODE, key)
-            out.write(MAGIC)
-            out.write(cipher.iv)
-            out.write(cipher.doFinal(plain))
-        }
+        Container.encryptStream(key, plain.inputStream(), target)
     }
 
     /**
@@ -88,53 +85,23 @@ object EnvelopeCrypto {
      * 导入几十 MB 的照片也不会出现「整张读进内存」的峰值。
      */
     fun encryptStreamToFile(key: SecretKey, input: InputStream, target: File) {
-        writeAtomically(target) { out ->
-            val cipher = Cipher.getInstance(TRANSFORMATION)
-            cipher.init(Cipher.ENCRYPT_MODE, key)
-            out.write(MAGIC)
-            out.write(cipher.iv)
-
-            val buffer = ByteArray(BUFFER)
-            while (true) {
-                val read = input.read(buffer)
-                if (read < 0) break
-                if (read == 0) continue
-                val enc = cipher.update(buffer, 0, read)
-                if (enc != null && enc.isNotEmpty()) out.write(enc)
-            }
-            out.write(cipher.doFinal())
-        }
+        Container.encryptStream(key, input, target)
     }
 
     fun encryptFileToFile(key: SecretKey, source: File, target: File) {
         FileInputStream(source).use { encryptStreamToFile(key, it, target) }
     }
 
-    fun decryptToStream(key: SecretKey, file: File, out: java.io.OutputStream) {
+    fun decryptToStream(key: SecretKey, file: File, out: OutputStream) {
         val plain = decryptFile(key, file)
         out.write(plain)
         out.flush()
     }
 
     /** 小文件（缩略图）编码后加密落盘的通用写法。 */
-    fun writeEncrypted(key: SecretKey, target: File, build: (java.io.ByteArrayOutputStream) -> Unit) {
+    fun writeEncrypted(key: SecretKey, target: File, build: (ByteArrayOutputStream) -> Unit) {
         val buffer = ByteArrayOutputStream()
         build(buffer)
         encryptBytesToFile(key, buffer.toByteArray(), target)
-    }
-
-    private inline fun writeAtomically(target: File, block: (FileOutputStream) -> Unit) {
-        val parent = target.parentFile
-        if (parent != null && !parent.exists()) parent.mkdirs()
-        val tmp = File(parent, target.name + ".part")
-        FileOutputStream(tmp).use { out ->
-            block(out)
-            out.flush()
-            out.fd.sync()
-        }
-        if (!tmp.renameTo(target)) {
-            tmp.delete()
-            throw java.io.IOException("写入 ${target.name} 失败")
-        }
     }
 }
