@@ -6,6 +6,8 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.tuguan.privategallery.data.DecryptingMediaSource
+import com.tuguan.privategallery.data.MediaFolder
+import com.tuguan.privategallery.data.MediaKind
 import com.tuguan.privategallery.data.MediaMeta
 import com.tuguan.privategallery.data.MediaRepository
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -25,6 +27,9 @@ class GalleryViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _media = MutableStateFlow<List<MediaMeta>>(emptyList())
     val media: StateFlow<List<MediaMeta>> = _media.asStateFlow()
+
+    private val _folders = MutableStateFlow<List<MediaFolder>>(emptyList())
+    val folders: StateFlow<List<MediaFolder>> = _folders.asStateFlow()
 
     private val _message = MutableStateFlow<String?>(null)
     val message: StateFlow<String?> = _message.asStateFlow()
@@ -47,18 +52,20 @@ class GalleryViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             repository.migrate()
             _media.value = repository.getAll()
+            _folders.value = repository.getFolders()
             repository.keyProblem?.let { _message.value = it }
         }
     }
 
     fun refresh() = viewModelScope.launch {
         _media.value = repository.getAll()
+        _folders.value = repository.getFolders()
     }
 
-    fun import(uris: List<Uri>) = viewModelScope.launch {
+    fun import(uris: List<Uri>, folderId: String? = null) = viewModelScope.launch {
         if (uris.isEmpty()) return@launch
         _importing.value = ImportingState(0, uris.size)
-        val result = repository.importMedia(uris) { done, total, meta ->
+        val result = repository.importMedia(uris, folderId) { done, total, meta ->
             _importing.value = ImportingState(done, total)
             // 每导入一条就加到列表里，不用等全部完成
             if (meta != null) {
@@ -75,6 +82,44 @@ class GalleryViewModel(app: Application) : AndroidViewModel(app) {
             if (result.failed > 0) append("；失败 ${result.failed} 个")
             // 编码不受支持是最常见的失败原因，单独说清楚，别让用户猜
             result.rejected.firstOrNull()?.let { append("（$it）") }
+        }
+    }
+
+    fun createFolder(name: String, kind: MediaKind) = viewModelScope.launch {
+        val folder = repository.createFolder(name, kind)
+        if (folder != null) {
+            _folders.value = repository.getFolders()
+            _message.value = "已新建文件夹「${folder.name}」"
+        } else {
+            _message.value = "新建文件夹失败"
+        }
+    }
+
+    fun renameFolder(id: String, name: String) = viewModelScope.launch {
+        if (repository.renameFolder(id, name)) {
+            _folders.value = repository.getFolders()
+            _message.value = "已重命名文件夹"
+        } else {
+            _message.value = "重命名失败"
+        }
+    }
+
+    fun deleteFolder(id: String) = viewModelScope.launch {
+        if (repository.deleteFolder(id)) {
+            _folders.value = repository.getFolders()
+            _media.value = repository.getAll()
+            _message.value = "已删除文件夹，内容退回未归类"
+        } else {
+            _message.value = "删除文件夹失败"
+        }
+    }
+
+    fun moveToFolder(mediaId: String, folderId: String?) = viewModelScope.launch {
+        if (repository.moveToFolder(mediaId, folderId)) {
+            _media.value = repository.getAll()
+            _message.value = if (folderId == null) "已移出文件夹" else "已移入文件夹"
+        } else {
+            _message.value = "移动失败"
         }
     }
 

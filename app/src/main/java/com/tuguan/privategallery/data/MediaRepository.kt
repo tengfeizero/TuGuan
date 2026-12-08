@@ -43,9 +43,10 @@ data class ImportResult(
  *   图片是降采样图，视频是首帧，音频是内嵌封面（没有则为空、显示音符）
  * - `files/previews/<id>.jpg` 图片查看用预览 2048px（密文，首次查看时生成）
  * - `files/keys/dek.wrapped` KEK 包裹后的 DEK
- * - `files/metadata.json`    索引、显示名、类型与时长
+ * - `files/metadata.json`    索引：文件夹列表 + 条目（显示名、类型、时长、所属文件夹）
  *
  * 旧版本遗留的 `<id>.enc`（Keystore 直加密）与 `<id>.img`（明文）由 [migrate] 自动转换。
+ * 旧版 `metadata.json` 是纯数组，读入时按「无文件夹」兼容。
  */
 class MediaRepository(private val context: Context) {
 
@@ -85,11 +86,16 @@ class MediaRepository(private val context: Context) {
     private fun previewFile(id: String) = File(previewDir, "$id.jpg")
 
     suspend fun getAll(): List<MediaMeta> = withContext(Dispatchers.IO) {
-        val list = mutex.withLock { readMetaLocked() }
+        val list = mutex.withLock { readIndexLocked().items }
         list.forEach { meta ->
             if (meta.width > 0 && meta.height > 0) dimCache[meta.id] = meta.width to meta.height
         }
         list.sortedByDescending { it.addedAt }
+    }
+
+    suspend fun getFolders(): List<MediaFolder> = withContext(Dispatchers.IO) {
+        mutex.withLock { readIndexLocked().folders }
+            .sortedWith(compareBy({ it.kind.name }, { it.createdAt }, { it.name }))
     }
 
     // ---------------------------------------------------------------- 迁移
@@ -190,9 +196,9 @@ class MediaRepository(private val context: Context) {
     /** 把迁移过程中读到的尺寸补进元数据，下次打开查看页就不必再解密。 */
     private suspend fun applyDims(updates: Map<String, Pair<Int, Int>>) {
         mutex.withLock {
-            val list = readMetaLocked()
+            val index = readIndexLocked()
             var changed = false
-            val next = list.map { meta ->
+            val next = index.items.map { meta ->
                 val dims = updates[meta.id]
                 if (dims != null && (meta.width != dims.first || meta.height != dims.second)) {
                     changed = true
@@ -201,7 +207,7 @@ class MediaRepository(private val context: Context) {
                     meta
                 }
             }
-            if (changed) writeMetaLocked(next)
+            if (changed) writeIndexLocked(index.copy(items = next))
         }
         updates.forEach { (id, dims) -> dimCache[id] = dims }
     }
@@ -235,6 +241,7 @@ class MediaRepository(private val context: Context) {
      */
     suspend fun importMedia(
         uris: List<Uri>,
+        folderId: String? = null,
         onProgress: (done: Int, total: Int, meta: MediaMeta?) -> Unit = { _, _, _ -> }
     ): ImportResult = withContext(Dispatchers.IO) {
         var imported = 0
@@ -298,17 +305,24 @@ class MediaRepository(private val context: Context) {
                     addedAt = System.currentTimeMillis(),
                     width = maxOf(probe.width, 0),
                     height = maxOf(probe.height, 0),
-                    durationMs = probe.durationMs
+                    durationMs = probe.durationMs,
+                    folderId = folderId
                 )
                 mutex.withLock {
-                    val list = readMetaLocked().toMutableList()
-                    list.add(newMeta)
-                    writeMetaLocked(list)
+                    val index = readIndexLocked()
+                    // 目标文件夹必须存在且同类型，否则退回未归类，避免挂到幽灵文件夹上
+                    val validFolder = folderId?.takeIf { fid ->
+                        index.folders.any { it.id == fid && it.kind == kind }
+                    }
+                    val stored = newMeta.copy(folderId = validFolder)
+                    writeIndexLocked(index.copy(items = index.items + stored))
+                    meta = stored
                 }
-                if (newMeta.width > 0 && newMeta.height > 0) {
-                    dimCache[id] = newMeta.width to newMeta.height
+                meta?.let { storedMeta ->
+                    if (storedMeta.width > 0 && storedMeta.height > 0) {
+                        dimCache[id] = storedMeta.width to storedMeta.height
+                    }
                 }
-                meta = newMeta
                 imported++
 
                 // 确认落盘成功后才删除原文件，避免丢数据
@@ -372,11 +386,12 @@ class MediaRepository(private val context: Context) {
 
         var ok = false
         mutex.withLock {
-            val list = readMetaLocked().toMutableList()
-            val index = list.indexOfFirst { it.id == id }
-            if (index >= 0) {
-                list[index] = list[index].copy(displayName = name)
-                writeMetaLocked(list)
+            val index = readIndexLocked()
+            val list = index.items.toMutableList()
+            val i = list.indexOfFirst { it.id == id }
+            if (i >= 0) {
+                list[i] = list[i].copy(displayName = name)
+                writeIndexLocked(index.copy(items = list))
                 ok = true
             }
         }
@@ -386,9 +401,10 @@ class MediaRepository(private val context: Context) {
     suspend fun delete(id: String): Boolean = withContext(Dispatchers.IO) {
         var ok = false
         mutex.withLock {
-            val list = readMetaLocked().toMutableList()
+            val index = readIndexLocked()
+            val list = index.items.toMutableList()
             if (list.removeAll { it.id == id }) {
-                writeMetaLocked(list)
+                writeIndexLocked(index.copy(items = list))
                 ok = true
             }
         }
@@ -399,6 +415,80 @@ class MediaRepository(private val context: Context) {
             thumbFile(id).delete()
             legacyThumbFile(id).delete()
             previewFile(id).delete()
+        }
+        ok
+    }
+
+    // ---------------------------------------------------------------- 文件夹
+
+    suspend fun createFolder(name: String, kind: MediaKind): MediaFolder? = withContext(Dispatchers.IO) {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) return@withContext null
+        val folder = MediaFolder(
+            id = UUID.randomUUID().toString(),
+            name = trimmed,
+            kind = kind,
+            createdAt = System.currentTimeMillis()
+        )
+        mutex.withLock {
+            val index = readIndexLocked()
+            // 同类型下重名不拦，用户可能想分两个「截图」；只保证 id 唯一
+            writeIndexLocked(index.copy(folders = index.folders + folder))
+        }
+        folder
+    }
+
+    suspend fun renameFolder(id: String, newName: String): Boolean = withContext(Dispatchers.IO) {
+        val name = newName.trim()
+        if (name.isEmpty()) return@withContext false
+        var ok = false
+        mutex.withLock {
+            val index = readIndexLocked()
+            val list = index.folders.toMutableList()
+            val i = list.indexOfFirst { it.id == id }
+            if (i >= 0) {
+                list[i] = list[i].copy(name = name)
+                writeIndexLocked(index.copy(folders = list))
+                ok = true
+            }
+        }
+        ok
+    }
+
+    /** 删除文件夹：里面的条目退回「未归类」，不删媒体本体。 */
+    suspend fun deleteFolder(id: String): Boolean = withContext(Dispatchers.IO) {
+        var ok = false
+        mutex.withLock {
+            val index = readIndexLocked()
+            if (index.folders.any { it.id == id }) {
+                writeIndexLocked(
+                    index.copy(
+                        folders = index.folders.filterNot { it.id == id },
+                        items = index.items.map {
+                            if (it.folderId == id) it.copy(folderId = null) else it
+                        }
+                    )
+                )
+                ok = true
+            }
+        }
+        ok
+    }
+
+    /** 把条目移进 / 移出文件夹。目标文件夹不存在或类型不符时视为移出。 */
+    suspend fun moveToFolder(mediaId: String, folderId: String?): Boolean = withContext(Dispatchers.IO) {
+        var ok = false
+        mutex.withLock {
+            val index = readIndexLocked()
+            val item = index.items.firstOrNull { it.id == mediaId } ?: return@withLock
+            val target = folderId?.let { fid -> index.folders.firstOrNull { it.id == fid } }
+            val nextFolder = target?.takeIf { it.kind == item.kind }?.id
+            writeIndexLocked(
+                index.copy(items = index.items.map {
+                    if (it.id == mediaId) it.copy(folderId = nextFolder) else it
+                })
+            )
+            ok = true
         }
         ok
     }
@@ -767,42 +857,89 @@ class MediaRepository(private val context: Context) {
 
     // ---------------------------------------------------------------- 元数据
 
-    private fun readMetaLocked(): List<MediaMeta> {
-        if (!metaFile.exists()) return emptyList()
+    /** 磁盘上的索引快照：文件夹 + 条目，一次读写保持一致。 */
+    private data class MediaIndex(
+        val folders: List<MediaFolder>,
+        val items: List<MediaMeta>
+    )
+
+    private fun readIndexLocked(): MediaIndex {
+        if (!metaFile.exists()) return MediaIndex(emptyList(), emptyList())
         return try {
             val text = metaFile.readText()
-            if (text.isBlank()) return emptyList()
-            val array = JSONArray(text)
-            (0 until array.length()).map { i ->
-                val obj = array.getJSONObject(i)
-                val mime = obj.optString("mimeType", "image/jpeg")
-                val kind = obj.optString("kind", "").takeIf { it.isNotEmpty() }
-                    ?.let { MediaKind.fromName(it) }
-                    ?: MediaKind.fromMime(mime)
-                    ?: MediaKind.IMAGE
-                MediaMeta(
-                    id = obj.getString("id"),
-                    displayName = obj.getString("displayName"),
-                    mimeType = mime,
-                    kind = kind,
-                    size = obj.optLong("size", 0L),
-                    addedAt = obj.optLong("addedAt", 0L),
-                    width = obj.optInt("width", 0),
-                    height = obj.optInt("height", 0),
-                    durationMs = obj.optLong("durationMs", 0L)
-                )
+            if (text.isBlank()) return MediaIndex(emptyList(), emptyList())
+            val trimmed = text.trimStart()
+            if (trimmed.startsWith("[")) {
+                // 旧版：根节点就是条目数组，没有文件夹
+                MediaIndex(emptyList(), parseItems(JSONArray(text)))
+            } else {
+                val root = JSONObject(text)
+                val foldersJson = root.optJSONArray("folders")
+                val folders = buildList {
+                    if (foldersJson != null) {
+                        for (i in 0 until foldersJson.length()) {
+                            val obj = foldersJson.getJSONObject(i)
+                            add(
+                                MediaFolder(
+                                    id = obj.getString("id"),
+                                    name = obj.getString("name"),
+                                    kind = MediaKind.fromName(obj.optString("kind", "")),
+                                    createdAt = obj.optLong("createdAt", 0L)
+                                )
+                            )
+                        }
+                    }
+                }
+                MediaIndex(folders, parseItems(root.optJSONArray("items") ?: JSONArray()))
             }
         } catch (e: Exception) {
             // 元数据损坏时留一份现场，避免悄悄覆盖用户数据
             val backup = File(context.filesDir, "metadata.json.corrupt.${System.currentTimeMillis()}")
             try { metaFile.renameTo(backup) } catch (_: Exception) { }
-            emptyList()
+            MediaIndex(emptyList(), emptyList())
         }
     }
 
-    private fun writeMetaLocked(list: List<MediaMeta>) {
+    private fun parseItems(array: JSONArray): List<MediaMeta> {
+        return (0 until array.length()).map { i ->
+            val obj = array.getJSONObject(i)
+            val mime = obj.optString("mimeType", "image/jpeg")
+            val kind = obj.optString("kind", "").takeIf { it.isNotEmpty() }
+                ?.let { MediaKind.fromName(it) }
+                ?: MediaKind.fromMime(mime)
+                ?: MediaKind.IMAGE
+            MediaMeta(
+                id = obj.getString("id"),
+                displayName = obj.getString("displayName"),
+                mimeType = mime,
+                kind = kind,
+                size = obj.optLong("size", 0L),
+                addedAt = obj.optLong("addedAt", 0L),
+                width = obj.optInt("width", 0),
+                height = obj.optInt("height", 0),
+                durationMs = obj.optLong("durationMs", 0L),
+                folderId = obj.optString("folderId", "").takeIf { it.isNotEmpty() }
+            )
+        }
+    }
+
+    private fun writeIndexLocked(index: MediaIndex) {
+        val root = JSONObject()
+        val foldersJson = JSONArray()
+        index.folders.forEach { folder ->
+            foldersJson.put(
+                JSONObject().apply {
+                    put("id", folder.id)
+                    put("name", folder.name)
+                    put("kind", folder.kind.name)
+                    put("createdAt", folder.createdAt)
+                }
+            )
+        }
+        root.put("folders", foldersJson)
+
         val array = JSONArray()
-        list.forEach { meta ->
+        index.items.forEach { meta ->
             array.put(
                 JSONObject().apply {
                     put("id", meta.id)
@@ -814,13 +951,16 @@ class MediaRepository(private val context: Context) {
                     put("width", meta.width)
                     put("height", meta.height)
                     put("durationMs", meta.durationMs)
+                    // 空字符串比缺字段更容易被旧代码读成「未归类」
+                    put("folderId", meta.folderId ?: "")
                 }
             )
         }
+        root.put("items", array)
 
         val temp = File(context.filesDir, "metadata.json.tmp")
         FileOutputStream(temp).use { out ->
-            out.write(array.toString().toByteArray(Charsets.UTF_8))
+            out.write(root.toString().toByteArray(Charsets.UTF_8))
             out.flush()
             out.fd.sync()
         }

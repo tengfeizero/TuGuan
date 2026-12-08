@@ -22,11 +22,23 @@ enum class MediaKind {
 }
 
 /**
+ * 文件夹：同一类型（图片 / 音频 / 视频）下的虚拟归类。
+ * 只改元数据里的归属关系，媒体本体文件不动。
+ */
+data class MediaFolder(
+    val id: String,
+    val name: String,
+    val kind: MediaKind,
+    val createdAt: Long
+)
+
+/**
  * 一条私密媒体的元数据。
  * 真正的文件以随机 id 命名并加密存放在 App 私有目录，displayName 只是用户看到的名字。
  *
  * [width] / [height] 记录原始像素尺寸：图片查看页要靠它算「适配屏幕」与「1:1」的缩放上下限，
  * 存下来就不必为了拿尺寸先解密整张图。[durationMs] 供音视频进度条使用，图片为 0。
+ * [folderId] 指向所属文件夹，空表示还在「未归类」里等整理。
  */
 data class MediaMeta(
     val id: String,
@@ -37,7 +49,8 @@ data class MediaMeta(
     val addedAt: Long,
     val width: Int = 0,
     val height: Int = 0,
-    val durationMs: Long = 0L
+    val durationMs: Long = 0L,
+    val folderId: String? = null
 ) {
     val isImage: Boolean get() = kind == MediaKind.IMAGE
     val isAudio: Boolean get() = kind == MediaKind.AUDIO
