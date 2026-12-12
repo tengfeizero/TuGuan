@@ -1,6 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
+    <!-- 指纹解锁：用 FingerprintManager 自己做界面，只需要这条普通权限 -->
+    <uses-permission android:name="android.permission.USE_FINGERPRINT" />
+
     <application
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"

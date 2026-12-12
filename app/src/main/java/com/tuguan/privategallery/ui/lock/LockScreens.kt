@@ -1,10 +1,13 @@
 package com.tuguan.privategallery.ui.lock
 
-import android.content.ContextWrapper
-import androidx.biometric.BiometricManager
-import androidx.biometric.BiometricPrompt
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,6 +21,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -46,6 +50,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -59,19 +64,11 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import androidx.core.content.ContextCompat
-import androidx.fragment.app.FragmentActivity
 import com.tuguan.privategallery.ui.theme.WeChatColors
 
+/** 这台设备能不能用指纹：有硬件 + 已录入。只认指纹，不认人脸。 */
 private fun biometricAvailable(context: android.content.Context): Boolean =
-    BiometricManager.from(context)
-        .canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG) == BiometricManager.BIOMETRIC_SUCCESS
-
-private tailrec fun android.content.Context.findFragmentActivity(): FragmentActivity? = when (this) {
-    is FragmentActivity -> this
-    is ContextWrapper -> baseContext.findFragmentActivity()
-    else -> null
-}
+    FingerprintUnlocker(context).isAvailable()
 
 /** 微信设置页风格的分组：白底圆角块，行间细分割线。 */
 @Composable
@@ -270,7 +267,7 @@ private fun lockFieldColors() = OutlinedTextFieldDefaults.colors(
 @Composable
 fun UnlockScreen(lockManager: AppLockManager, onSuccess: () -> Unit) {
     val context = LocalContext.current
-    val activity = context.findFragmentActivity()
+    val fingerprint = remember { FingerprintUnlocker(context.applicationContext) }
 
     val hasPattern = lockManager.isPatternSet()
     val hasBio = lockManager.isBiometricEnabled()
@@ -300,6 +297,10 @@ fun UnlockScreen(lockManager: AppLockManager, onSuccess: () -> Unit) {
     var patternClearSignal by remember { mutableStateOf(0) }
     /** 加一次就重弹一次指纹：首次进入与「重新识别」共用同一条路径。 */
     var bioAttempt by remember { mutableStateOf(0) }
+    /** 传感器是否正在等手指。用来做那个很轻的呼吸圈。 */
+    var bioScanning by remember { mutableStateOf(false) }
+    /** 刚按了一次但没对上：图标转红提示重试。 */
+    var bioFailed by remember { mutableStateOf(false) }
 
     fun checkText() {
         if (lockManager.verifyTextPassword(input)) {
@@ -310,49 +311,39 @@ fun UnlockScreen(lockManager: AppLockManager, onSuccess: () -> Unit) {
         }
     }
 
-    fun startBiometric() {
-        val act = activity
-        if (act == null) {
-            note = "这台设备无法启动指纹识别，请用$fallbackLabel 解锁"
-            method = if (hasPattern) "pattern" else "text"
-            return
-        }
-        val executor = ContextCompat.getMainExecutor(act)
-        val prompt = BiometricPrompt(
-            act,
-            executor,
-            object : BiometricPrompt.AuthenticationCallback() {
-                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-                    onSuccess()
-                }
-
-                override fun onAuthenticationFailed() {
-                    // 手指没对上：系统弹窗还开着，让用户接着试，不切方式
-                    note = "没识别上，请再试一次"
-                }
-
-                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
-                    // 取消、指纹被锁、硬件不可用——一律退到次选方式
-                    note = when (errorCode) {
-                        BiometricPrompt.ERROR_USER_CANCELED,
-                        BiometricPrompt.ERROR_NEGATIVE_BUTTON -> "已取消指纹，请用$fallbackLabel 解锁"
-                        else -> "$errString，请用$fallbackLabel 解锁"
-                    }
-                    method = if (hasPattern) "pattern" else "text"
-                }
+    fun startFingerprint() {
+        bioScanning = true
+        bioFailed = false
+        fingerprint.start(
+            onSucceeded = { onSuccess() },
+            onFailed = {
+                // 手指没对上，传感器还在监听，让它接着按，不切方式
+                bioFailed = true
+            },
+            onError = { code, _ ->
+                bioScanning = false
+                bioFailed = false
+                note = fingerprint.friendlyError(code, fallbackLabel)
+                method = if (hasPattern) "pattern" else "text"
             }
         )
-        val info = BiometricPrompt.PromptInfo.Builder()
-            .setTitle("图管解锁")
-            .setNegativeButtonText("用$fallbackLabel")
-            .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
-            .build()
-        prompt.authenticate(info)
     }
 
-    // 进页面（或点了「重新识别」）就直接弹指纹，不用再点一次按钮
+    // 进页面（或点了「重新识别」）就直接开始监听，不用再点一次按钮
     LaunchedEffect(bioAttempt) {
-        if (method == "biometric") startBiometric()
+        if (method == "biometric") startFingerprint()
+    }
+
+    // 切到别的方式就立刻停下传感器，别让它在后台一直亮着
+    LaunchedEffect(method) {
+        if (method != "biometric") {
+            fingerprint.cancel()
+            bioScanning = false
+            bioFailed = false
+        }
+    }
+    DisposableEffect(Unit) {
+        onDispose { fingerprint.cancel() }
     }
 
     Scaffold(containerColor = WeChatColors.Background) { padding ->
@@ -386,27 +377,64 @@ fun UnlockScreen(lockManager: AppLockManager, onSuccess: () -> Unit) {
 
             when (method) {
                 "biometric" -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Box(
-                        modifier = Modifier
-                            .size(96.dp)
-                            .clip(RoundedCornerShape(48.dp))
-                            .background(WeChatColors.GreenLight)
-                            .clickable { bioAttempt++ },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            Icons.Filled.Fingerprint,
-                            contentDescription = "指纹解锁",
-                            tint = WeChatColors.Green,
-                            modifier = Modifier.size(48.dp)
+                    // 呼吸圈：只在等手指时轻轻起伏，安静地说「我在听」。
+                    // 不用系统弹框，是因为 OEM 那层浮层又暗又挤，和这个白底页面完全不搭。
+                    val transition = rememberInfiniteTransition(label = "finger")
+                    val breath by transition.animateFloat(
+                        initialValue = 0f,
+                        targetValue = 1f,
+                        animationSpec = infiniteRepeatable(
+                            animation = tween(1500),
+                            repeatMode = RepeatMode.Reverse
+                        ),
+                        label = "breath"
+                    )
+                    val ringAlpha = if (bioScanning) 0.10f + 0.12f * breath else 0.08f
+
+                    Box(contentAlignment = Alignment.Center) {
+                        Box(
+                            modifier = Modifier
+                                .size(128.dp)
+                                .clip(CircleShape)
+                                .background(WeChatColors.Green.copy(alpha = ringAlpha))
+                        )
+                        Box(
+                            modifier = Modifier
+                                .size(92.dp)
+                                .clip(CircleShape)
+                                .background(WeChatColors.GreenLight)
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null
+                                ) {
+                                    // 点一下重新开始一轮（超时或被系统收回后能自己再来）
+                                    bioAttempt++
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                Icons.Filled.Fingerprint,
+                                contentDescription = "指纹解锁",
+                                tint = if (bioFailed) WeChatColors.Red else WeChatColors.Green,
+                                modifier = Modifier.size(44.dp)
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(18.dp))
+                    Text(
+                        text = if (bioFailed) "没识别上，请再试一次" else "轻触指纹传感器",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (bioFailed) WeChatColors.Red else WeChatColors.TextSecondary
+                    )
+                    TextButton(onClick = {
+                        method = if (hasPattern) "pattern" else "text"
+                    }) {
+                        Text(
+                            "用$fallbackLabel 解锁",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = WeChatColors.TextSecondary.copy(alpha = 0.75f)
                         )
                     }
-                    Spacer(Modifier.height(12.dp))
-                    Text(
-                        "轻触指纹图标重新识别",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = WeChatColors.TextSecondary
-                    )
                 }
 
                 "pattern" -> PatternLockView(
