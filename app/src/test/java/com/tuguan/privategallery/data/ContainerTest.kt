@@ -117,4 +117,45 @@ class ContainerTest {
         assertTrue(Container.readHeader(write("g.img", data))!!.plainLength == data.size.toLong())
         assertArrayEquals(data, Container.decryptBytes(key, sealed))
     }
+
+    /**
+     * 超过 2 GB 的容器必须被接受。
+     *
+     * 之前长度上限写成了 `Int.MAX_VALUE`，手机录的 4K 视频（3~5 GB）会整包被判成非法头部，
+     * 表现就是「导入成功但播放页说无法播放」。这里手工拼一个 3 GB 的头部，
+     * 长度字段与「应有的文件长度」对得上，解析就必须成功——不真写 3 GB 磁盘。
+     */
+    @Test
+    fun headerAcceptsPlaintextLargerThanTwoGigabytes() {
+        val blockSize = Container.BLOCK_SIZE
+        val plainLength = 3L * 1024 * 1024 * 1024 + 12345 // 3 GB + 12345
+        val blockCount = 3073
+        val bodySize = (blockCount - 1).toLong() * (blockSize + Container.TAG_LENGTH) +
+            (plainLength - (blockCount - 1).toLong() * blockSize) + Container.TAG_LENGTH
+        val fileLength = Container.HEADER_LENGTH + bodySize
+
+        val buf = ByteArray(Container.HEADER_LENGTH)
+        "TG02".toByteArray(Charsets.US_ASCII).copyInto(buf, 0)
+        putInt(buf, 4, blockSize)
+        putLong(buf, 8, plainLength)
+
+        val header = requireNotNull(Container.parseHeader(buf, fileLength))
+        assertEquals(plainLength, header.plainLength)
+        assertEquals(blockCount, header.blockCount)
+        assertEquals(12345, header.plainSizeOf(blockCount - 1))
+        assertEquals(blockSize, header.plainSizeOf(0))
+
+        // 超过 1 TiB 仍然拒绝：那是明显的脏数据，不是视频
+        val absurd = 1_099_511_627_777L
+        putLong(buf, 8, absurd)
+        assertNull(Container.parseHeader(buf, fileLength))
+    }
+
+    private fun putInt(buf: ByteArray, at: Int, value: Int) {
+        for (i in 0 until 4) buf[at + i] = (value ushr (24 - 8 * i)).toByte()
+    }
+
+    private fun putLong(buf: ByteArray, at: Int, value: Long) {
+        for (i in 0 until 8) buf[at + i] = (value ushr (56 - 8 * i)).toByte()
+    }
 }

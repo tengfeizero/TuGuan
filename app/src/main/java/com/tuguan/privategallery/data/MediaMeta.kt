@@ -22,14 +22,17 @@ enum class MediaKind {
 }
 
 /**
- * 文件夹：同一类型（图片 / 音频 / 视频）下的虚拟归类。
- * 只改元数据里的归属关系，媒体本体文件不动。
+ * 文件夹：同一类型（图片 / 音频 / 视频）下的虚拟归类，只改元数据里的归属关系，媒体本体文件不动。
+ *
+ * [parentId] 为空表示这个分类的顶层文件夹，否则挂在另一个同类型文件夹下面，
+ * 于是可以像系统文件系统一样一层层套下去（`2024 / 旅行 / 海边`）。
  */
 data class MediaFolder(
     val id: String,
     val name: String,
     val kind: MediaKind,
-    val createdAt: Long
+    val createdAt: Long,
+    val parentId: String? = null
 )
 
 /**

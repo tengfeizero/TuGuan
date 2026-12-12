@@ -21,6 +21,19 @@ data class ImportingState(
     val total: Int
 )
 
+/**
+ * 导出进度。[total] 为 0 表示还没读到文件头（正常只有一瞬），此时只显示「准备中」。
+ */
+data class ExportingState(
+    val id: String,
+    val name: String,
+    val written: Long,
+    val total: Long
+) {
+    val fraction: Float
+        get() = if (total > 0L) (written.toFloat() / total).coerceIn(0f, 1f) else 0f
+}
+
 class GalleryViewModel(app: Application) : AndroidViewModel(app) {
 
     private val repository = MediaRepository(app.applicationContext)
@@ -36,6 +49,13 @@ class GalleryViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _importing = MutableStateFlow<ImportingState?>(null)
     val importing: StateFlow<ImportingState?> = _importing.asStateFlow()
+
+    /** 当前正在导出的那一条；null 表示没有导出任务。 */
+    private val _exporting = MutableStateFlow<ExportingState?>(null)
+    val exporting: StateFlow<ExportingState?> = _exporting.asStateFlow()
+
+    /** 这个文件现在能不能删：导出中的文件不能删。 */
+    fun isExporting(id: String): Boolean = repository.isExporting(id)
 
     /**
      * 切后台时记下的播放头位置，回到前台时用来接着放。
@@ -74,6 +94,7 @@ class GalleryViewModel(app: Application) : AndroidViewModel(app) {
         }
         _importing.value = null
         _media.value = repository.getAll()
+        _folders.value = repository.getFolders()
         _message.value = repository.keyProblem ?: buildString {
             append("导入 ${result.imported} 个，已清理原文件 ${result.sourceDeleted} 个")
             if (result.sourceNotDeleted > 0) {
@@ -85,15 +106,40 @@ class GalleryViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun createFolder(name: String, kind: MediaKind) = viewModelScope.launch {
-        val folder = repository.createFolder(name, kind)
-        if (folder != null) {
-            _folders.value = repository.getFolders()
-            _message.value = "已新建文件夹「${folder.name}」"
-        } else {
-            _message.value = "新建文件夹失败"
+    /**
+     * 导入整个文件夹：递归遍历所选目录，按原目录结构建好子文件夹再逐个导入。
+     * 文件可能很多，所以列表在全部结束时统一刷新一次，进度条实时走。
+     */
+    fun importFolder(treeUri: Uri, folderId: String?, deleteSource: Boolean) = viewModelScope.launch {
+        _importing.value = ImportingState(0, 0)
+        val result = repository.importTree(treeUri, folderId, deleteSource) { done, total ->
+            _importing.value = ImportingState(done, total)
+        }
+        _importing.value = null
+        _media.value = repository.getAll()
+        _folders.value = repository.getFolders()
+        _message.value = repository.keyProblem ?: buildString {
+            if (result.imported == 0 && result.failed == 0 && result.rejected.isNotEmpty()) {
+                append(result.rejected.first())
+            } else {
+                append("导入 ${result.imported} 个")
+                if (result.failed > 0) append("；跳过 ${result.failed} 个不支持的文件")
+                if (deleteSource) append("，已清理原文件 ${result.sourceDeleted} 个")
+                result.rejected.firstOrNull()?.let { append("（$it）") }
+            }
         }
     }
+
+    fun createFolder(name: String, kind: MediaKind, parentId: String? = null) =
+        viewModelScope.launch {
+            val folder = repository.createFolder(name, kind, parentId)
+            if (folder != null) {
+                _folders.value = repository.getFolders()
+                _message.value = "已新建文件夹「${folder.name}」"
+            } else {
+                _message.value = "新建文件夹失败（层级太深或位置已失效）"
+            }
+        }
 
     fun renameFolder(id: String, name: String) = viewModelScope.launch {
         if (repository.renameFolder(id, name)) {
@@ -108,7 +154,7 @@ class GalleryViewModel(app: Application) : AndroidViewModel(app) {
         if (repository.deleteFolder(id)) {
             _folders.value = repository.getFolders()
             _media.value = repository.getAll()
-            _message.value = "已删除文件夹，内容退回未归类"
+            _message.value = "已删除文件夹（含子文件夹），内容退回未归类"
         } else {
             _message.value = "删除文件夹失败"
         }
@@ -123,8 +169,26 @@ class GalleryViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun export(id: String, target: Uri) = viewModelScope.launch {
-        _message.value = if (repository.export(id, target)) "已导出到选定位置" else "导出失败"
+    /** 该文件夹连同所有后代的 id：删除时要把整棵子树一起算掉。 */
+    fun folderSubtreeIds(id: String): Set<String> = repository.subtreeIds(_folders.value, id)
+
+    /**
+     * 导出到用户选定的位置，逐块回报进度。
+     *
+     * 一次只允许跑一个导出任务：进度条只有一个位置，两个任务会互相覆盖。
+     * 导出期间该文件不可删除（见 [isExporting]），否则用户会拿到一个半截文件。
+     */
+    fun export(id: String, target: Uri, name: String) = viewModelScope.launch {
+        if (_exporting.value != null) {
+            _message.value = "已有导出任务在进行，请等它完成"
+            return@launch
+        }
+        _exporting.value = ExportingState(id, name, 0L, 0L)
+        val ok = repository.export(id, target) { written, total ->
+            _exporting.value = ExportingState(id, name, written, total)
+        }
+        _exporting.value = null
+        _message.value = if (ok) "已导出「$name」" else "导出失败"
     }
 
     fun rename(id: String, name: String) = viewModelScope.launch {
@@ -137,6 +201,11 @@ class GalleryViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun delete(id: String) = viewModelScope.launch {
+        // 界面已经把入口置灰，这里再挡一层：导出真的在跑时不能把源文件抽走
+        if (repository.isExporting(id)) {
+            _message.value = "正在导出，导出完成后再删除"
+            return@launch
+        }
         if (repository.delete(id)) {
             _media.value = repository.getAll()
             _message.value = "已删除"

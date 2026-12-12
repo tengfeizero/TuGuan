@@ -27,6 +27,7 @@ import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Fingerprint
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -45,6 +46,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -55,6 +57,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
@@ -161,188 +164,95 @@ private fun PrimaryButton(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SetupLockScreen(lockManager: AppLockManager, onDone: () -> Unit) {
-    val context = LocalContext.current
-    val hasBiometric = remember { biometricAvailable(context) }
-
-    var textDone by remember { mutableStateOf(lockManager.isTextSet()) }
-    var patternDone by remember { mutableStateOf(lockManager.isPatternSet()) }
-    var bioDone by remember { mutableStateOf(lockManager.isBiometricEnabled()) }
-
     var pwd1 by remember { mutableStateOf("") }
     var pwd2 by remember { mutableStateOf("") }
     var message by remember { mutableStateOf<String?>(null) }
 
-    var firstPattern by remember { mutableStateOf<List<Int>?>(null) }
-    var patternClear by remember { mutableStateOf(0) }
-    var patternError by remember { mutableStateOf<String?>(null) }
-
-    fun saveText() {
+    fun save() {
         when {
             pwd1.length < 4 -> message = "密码至少 4 位"
             pwd1 != pwd2 -> message = "两次输入不一致"
             else -> {
                 lockManager.setTextPassword(pwd1)
-                textDone = true
-                pwd1 = ""
-                pwd2 = ""
-                message = null
+                onDone()
             }
         }
     }
 
-    Scaffold(
-        containerColor = WeChatColors.Background,
-        topBar = {
-            TopAppBar(
-                title = { Text("设置解锁") },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = WeChatColors.Background,
-                    titleContentColor = WeChatColors.TextPrimary
-                )
-            )
-        }
-    ) { padding ->
+    Scaffold(containerColor = WeChatColors.Background) { padding ->
         Column(
             modifier = Modifier
                 .padding(padding)
                 .fillMaxSize()
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
+                .padding(horizontal = 24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Hint("至少设置一种方式 · 密码仅存本机，忘记无法找回")
+            Spacer(Modifier.height(64.dp))
 
-            SettingsGroup {
-                SettingsRow(
-                    title = "文本密码",
-                    value = if (textDone) "已设置" else null,
-                    trailing = {
-                        TextButton(onClick = { textDone = false }) {
-                            Text(if (textDone) "修改" else "设置", color = WeChatColors.Green)
-                        }
-                    }
+            Box(
+                modifier = Modifier
+                    .size(64.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(WeChatColors.GreenLight),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    Icons.Filled.Lock,
+                    contentDescription = null,
+                    tint = WeChatColors.Green,
+                    modifier = Modifier.size(32.dp)
                 )
-                if (!textDone) {
-                    GroupDivider()
-                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        OutlinedTextField(
-                            value = pwd1,
-                            onValueChange = { pwd1 = it },
-                            placeholder = { Text("密码（至少 4 位）") },
-                            singleLine = true,
-                            visualTransformation = PasswordVisualTransformation(),
-                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
-                            colors = lockFieldColors(),
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        OutlinedTextField(
-                            value = pwd2,
-                            onValueChange = { pwd2 = it },
-                            placeholder = { Text("确认密码") },
-                            singleLine = true,
-                            visualTransformation = PasswordVisualTransformation(),
-                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                            keyboardActions = KeyboardActions(onDone = { saveText() }),
-                            colors = lockFieldColors(),
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        PrimaryButton("保存", onClick = { saveText() })
-                    }
-                }
             }
+            Spacer(Modifier.height(16.dp))
+            Text("设置解锁密码", style = MaterialTheme.typography.titleLarge)
+            Spacer(Modifier.height(8.dp))
+            Text(
+                "密码只保存在本机，忘记无法找回",
+                style = MaterialTheme.typography.bodySmall,
+                color = WeChatColors.TextSecondary
+            )
+            Spacer(Modifier.height(32.dp))
 
-            SettingsGroup {
-                SettingsRow(
-                    title = "手势密码",
-                    value = if (patternDone) "已设置" else null,
-                    trailing = {
-                        TextButton(onClick = {
-                            patternDone = false
-                            firstPattern = null
-                            patternClear++
-                        }) {
-                            Text(if (patternDone) "修改" else "设置", color = WeChatColors.Green)
-                        }
-                    }
-                )
-                if (!patternDone) {
-                    GroupDivider()
-                    Column(
-                        modifier = Modifier.padding(16.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Text(
-                            if (firstPattern == null) "绘制手势，至少 4 个点" else "再画一次确认",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = WeChatColors.TextSecondary
-                        )
-                        PatternLockView(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(220.dp),
-                            clearSignal = patternClear,
-                            onPatternComplete = { pattern ->
-                                if (firstPattern == null) {
-                                    firstPattern = pattern
-                                    patternClear++
-                                    patternError = null
-                                } else if (pattern == firstPattern) {
-                                    lockManager.setPattern(pattern)
-                                    patternDone = true
-                                    firstPattern = null
-                                    patternClear++
-                                    patternError = null
-                                } else {
-                                    patternError = "两次不一致，请重画"
-                                    firstPattern = null
-                                    patternClear++
-                                }
-                            },
-                            onTooShort = { patternError = "至少连接 4 个点" }
-                        )
-                        patternError?.let {
-                            Text(it, color = WeChatColors.Red, style = MaterialTheme.typography.bodySmall)
-                        }
-                        if (firstPattern != null || patternError != null) {
-                            TextButton(onClick = {
-                                firstPattern = null
-                                patternError = null
-                                patternClear++
-                            }) { Text("重画", color = WeChatColors.TextSecondary) }
-                        }
-                    }
-                }
-            }
-
-            if (hasBiometric) {
-                SettingsGroup {
-                    SettingsRow(
-                        title = "指纹解锁",
-                        trailing = {
-                            Switch(
-                                checked = bioDone,
-                                onCheckedChange = { checked ->
-                                    if (checked && !textDone && !patternDone) {
-                                        message = "请先设置密码或手势作为备用"
-                                    } else {
-                                        lockManager.setBiometricEnabled(checked)
-                                        bioDone = checked
-                                        message = null
-                                    }
-                                },
-                                colors = SwitchDefaults.colors(checkedTrackColor = WeChatColors.Green)
-                            )
-                        }
-                    )
-                }
-            }
+            OutlinedTextField(
+                value = pwd1,
+                onValueChange = { pwd1 = it },
+                placeholder = { Text("密码（至少 4 位）") },
+                singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                colors = lockFieldColors(),
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(Modifier.height(10.dp))
+            OutlinedTextField(
+                value = pwd2,
+                onValueChange = { pwd2 = it },
+                placeholder = { Text("确认密码") },
+                singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { save() }),
+                colors = lockFieldColors(),
+                modifier = Modifier.fillMaxWidth()
+            )
 
             message?.let {
+                Spacer(Modifier.height(10.dp))
                 Text(it, color = WeChatColors.Red, style = MaterialTheme.typography.bodySmall)
             }
 
-            PrimaryButton("完成", enabled = textDone || patternDone || bioDone, onClick = onDone)
+            Spacer(Modifier.height(20.dp))
+            PrimaryButton("开始使用", onClick = { save() })
+
+            Spacer(Modifier.height(16.dp))
+            // 首设只要求密码：手势、指纹是「用顺手了再说」的事，放进安全设置里
+            Text(
+                "手势解锁、指纹解锁可以稍后在「安全」里添加",
+                style = MaterialTheme.typography.bodySmall,
+                color = WeChatColors.TextSecondary,
+                textAlign = TextAlign.Center
+            )
             Spacer(Modifier.height(8.dp))
         }
     }
@@ -362,17 +272,34 @@ fun UnlockScreen(lockManager: AppLockManager, onSuccess: () -> Unit) {
     val context = LocalContext.current
     val activity = context.findFragmentActivity()
 
-    val hasText = lockManager.isTextSet()
     val hasPattern = lockManager.isPatternSet()
     val hasBio = lockManager.isBiometricEnabled()
+    val bioUsable = hasBio && biometricAvailable(context)
 
+    /** 退到哪一级：手势优先于密码。 */
+    val fallbackLabel = if (hasPattern) "手势" else "密码"
+
+    // 只呈现一种方式，优先级：指纹 > 手势 > 密码。
+    // 但优先级不能变成「唯一出路」——指纹被系统锁定、传感器抖动、用户误触取消，
+    // 都必须能落到下一级，否则用户会被自己的锁挡在门外。
     var method by remember {
-        mutableStateOf(if (hasText) "text" else if (hasPattern) "pattern" else "biometric")
+        mutableStateOf(
+            when {
+                bioUsable -> "biometric"
+                hasPattern -> "pattern"
+                else -> "text"
+            }
+        )
     }
     var input by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
+    var note by remember {
+        mutableStateOf(if (hasBio && !bioUsable) "指纹当前不可用，请用$fallbackLabel 解锁" else null)
+    }
     var patternErrorSignal by remember { mutableStateOf(0) }
     var patternClearSignal by remember { mutableStateOf(0) }
+    /** 加一次就重弹一次指纹：首次进入与「重新识别」共用同一条路径。 */
+    var bioAttempt by remember { mutableStateOf(0) }
 
     fun checkText() {
         if (lockManager.verifyTextPassword(input)) {
@@ -384,13 +311,15 @@ fun UnlockScreen(lockManager: AppLockManager, onSuccess: () -> Unit) {
     }
 
     fun startBiometric() {
-        if (activity == null) {
-            error = "无法启动生物识别"
+        val act = activity
+        if (act == null) {
+            note = "这台设备无法启动指纹识别，请用$fallbackLabel 解锁"
+            method = if (hasPattern) "pattern" else "text"
             return
         }
-        val executor = ContextCompat.getMainExecutor(activity)
+        val executor = ContextCompat.getMainExecutor(act)
         val prompt = BiometricPrompt(
-            activity,
+            act,
             executor,
             object : BiometricPrompt.AuthenticationCallback() {
                 override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
@@ -398,22 +327,32 @@ fun UnlockScreen(lockManager: AppLockManager, onSuccess: () -> Unit) {
                 }
 
                 override fun onAuthenticationFailed() {
-                    error = "识别失败，请重试"
+                    // 手指没对上：系统弹窗还开着，让用户接着试，不切方式
+                    note = "没识别上，请再试一次"
                 }
 
                 override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
-                    if (errorCode != BiometricPrompt.ERROR_USER_CANCELED) {
-                        error = errString.toString()
+                    // 取消、指纹被锁、硬件不可用——一律退到次选方式
+                    note = when (errorCode) {
+                        BiometricPrompt.ERROR_USER_CANCELED,
+                        BiometricPrompt.ERROR_NEGATIVE_BUTTON -> "已取消指纹，请用$fallbackLabel 解锁"
+                        else -> "$errString，请用$fallbackLabel 解锁"
                     }
+                    method = if (hasPattern) "pattern" else "text"
                 }
             }
         )
         val info = BiometricPrompt.PromptInfo.Builder()
             .setTitle("图管解锁")
-            .setNegativeButtonText("其他方式")
+            .setNegativeButtonText("用$fallbackLabel")
             .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
             .build()
         prompt.authenticate(info)
+    }
+
+    // 进页面（或点了「重新识别」）就直接弹指纹，不用再点一次按钮
+    LaunchedEffect(bioAttempt) {
+        if (method == "biometric") startBiometric()
     }
 
     Scaffold(containerColor = WeChatColors.Background) { padding ->
@@ -435,53 +374,59 @@ fun UnlockScreen(lockManager: AppLockManager, onSuccess: () -> Unit) {
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
-                    Icons.Filled.Fingerprint,
+                    Icons.Filled.Lock,
                     contentDescription = null,
                     tint = WeChatColors.Green,
-                    modifier = Modifier.size(34.dp)
+                    modifier = Modifier.size(32.dp)
                 )
             }
             Spacer(Modifier.height(16.dp))
             Text("图管已锁定", style = MaterialTheme.typography.titleLarge)
             Spacer(Modifier.height(28.dp))
 
-            // 方式切换：有多种方式时才显示
-            if ((hasText && hasPattern) || (hasBio && (hasText || hasPattern))) {
-                if (hasText && hasPattern) {
-                    Row(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(WeChatColors.Divider.copy(alpha = 0.5f))
-                            .padding(3.dp),
-                        horizontalArrangement = Arrangement.spacedBy(2.dp)
-                    ) {
-                        listOf("text" to "密码", "pattern" to "手势").forEach { (key, label) ->
-                            val selected = method == key
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(if (selected) WeChatColors.Surface else WeChatColors.Background.copy(alpha = 0f))
-                                    .clickable {
-                                        method = key
-                                        error = null
-                                        input = ""
-                                    }
-                                    .padding(horizontal = 20.dp, vertical = 6.dp)
-                            ) {
-                                Text(
-                                    label,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = if (selected) WeChatColors.TextPrimary else WeChatColors.TextSecondary
-                                )
-                            }
-                        }
-                    }
-                    Spacer(Modifier.height(20.dp))
-                }
-            }
-
             when (method) {
-                "text" -> {
+                "biometric" -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Box(
+                        modifier = Modifier
+                            .size(96.dp)
+                            .clip(RoundedCornerShape(48.dp))
+                            .background(WeChatColors.GreenLight)
+                            .clickable { bioAttempt++ },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            Icons.Filled.Fingerprint,
+                            contentDescription = "指纹解锁",
+                            tint = WeChatColors.Green,
+                            modifier = Modifier.size(48.dp)
+                        )
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    Text(
+                        "轻触指纹图标重新识别",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = WeChatColors.TextSecondary
+                    )
+                }
+
+                "pattern" -> PatternLockView(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(260.dp),
+                    errorSignal = patternErrorSignal,
+                    clearSignal = patternClearSignal,
+                    onPatternComplete = { pattern ->
+                        if (lockManager.verifyPattern(pattern)) {
+                            onSuccess()
+                        } else {
+                            error = "手势错误"
+                            patternErrorSignal++
+                        }
+                    },
+                    onTooShort = { error = "至少连接 4 个点" }
+                )
+
+                else -> {
                     OutlinedTextField(
                         value = input,
                         onValueChange = { input = it },
@@ -496,25 +441,6 @@ fun UnlockScreen(lockManager: AppLockManager, onSuccess: () -> Unit) {
                     Spacer(Modifier.height(16.dp))
                     PrimaryButton("解锁", onClick = { checkText() })
                 }
-
-                "pattern" -> {
-                    PatternLockView(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(260.dp),
-                        errorSignal = patternErrorSignal,
-                        clearSignal = patternClearSignal,
-                        onPatternComplete = { pattern ->
-                            if (lockManager.verifyPattern(pattern)) {
-                                onSuccess()
-                            } else {
-                                error = "手势错误"
-                                patternErrorSignal++
-                            }
-                        },
-                        onTooShort = { error = "至少连接 4 个点" }
-                    )
-                }
             }
 
             error?.let {
@@ -522,9 +448,25 @@ fun UnlockScreen(lockManager: AppLockManager, onSuccess: () -> Unit) {
                 Text(it, color = WeChatColors.Red, style = MaterialTheme.typography.bodySmall)
             }
 
-            if (hasBio) {
-                Spacer(Modifier.height(28.dp))
-                TextButton(onClick = { startBiometric() }) {
+            note?.let {
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    it,
+                    color = WeChatColors.TextSecondary,
+                    style = MaterialTheme.typography.bodySmall,
+                    textAlign = TextAlign.Center
+                )
+            }
+
+            // 指纹已启用、当前却停在其他方式上（被降级了）：留一个回去的入口
+            if (hasBio && method != "biometric") {
+                Spacer(Modifier.height(20.dp))
+                TextButton(onClick = {
+                    error = null
+                    note = null
+                    method = "biometric"
+                    bioAttempt++
+                }) {
                     Icon(
                         Icons.Filled.Fingerprint,
                         contentDescription = null,
@@ -532,7 +474,7 @@ fun UnlockScreen(lockManager: AppLockManager, onSuccess: () -> Unit) {
                         modifier = Modifier.size(18.dp)
                     )
                     Spacer(Modifier.width(6.dp))
-                    Text("指纹解锁", color = WeChatColors.Green)
+                    Text("改用指纹", color = WeChatColors.Green)
                 }
             }
         }

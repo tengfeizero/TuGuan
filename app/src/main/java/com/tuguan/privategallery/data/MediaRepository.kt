@@ -18,6 +18,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import javax.crypto.SecretKey
 
 data class ImportResult(
     val imported: Int,
@@ -26,6 +27,14 @@ data class ImportResult(
     val failed: Int,
     /** 被拒绝的原因（编码不受支持等），给用户一句人话。 */
     val rejected: List<String> = emptyList()
+)
+
+/** 目录树里一条待导入的媒体：[dirSegments] 是相对所选根目录的层级名（含根目录本身）。 */
+private data class TreeMediaEntry(
+    val uri: Uri,
+    val dirSegments: List<String>,
+    val displayName: String,
+    val mimeType: String
 )
 
 /**
@@ -262,81 +271,17 @@ class MediaRepository(private val context: Context) {
         }
 
         for ((index, uri) in uris.withIndex()) {
-            var tempFile: File? = null
-            var assignedId: String? = null
             var meta: MediaMeta? = null
             try {
-                val displayName = queryDisplayName(uri) ?: "媒体_${System.currentTimeMillis()}"
-                val mimeType = context.contentResolver.getType(uri) ?: "application/octet-stream"
-                val kind = MediaProbe.kindOf(mimeType, displayName)
-                    ?: throw UnsupportedMediaException("不认识的文件类型：$displayName")
-                val id = UUID.randomUUID().toString()
-                assignedId = id
-
-                val tmp = File(imageDir, "$id.tmp")
-                tempFile = tmp
-                context.contentResolver.openInputStream(uri)?.use { input ->
-                    FileOutputStream(tmp).use { out ->
-                        input.copyTo(out, 64 * 1024)
-                        out.flush()
-                        out.fd.sync()
-                    }
-                } ?: throw IllegalArgumentException("无法读取该文件")
-
-                if (tmp.length() == 0L) throw IllegalArgumentException("文件内容为空")
-                val plainSize = tmp.length()
-
-                // 先探测：解不了的编码在这里就被拦下，不会写进加密库
-                MediaProbe.ensureDecodable(tmp, kind)
-                val probe = MediaProbe.probe(tmp, kind, THUMB_SIZE)
-
-                // 流式加密（内存占用恒定），成功后明文只剩这几十毫秒的生命
-                EnvelopeCrypto.encryptFileToFile(key, tmp, imageFile(id))
-                probe.thumbnail?.let { saveThumb(id, it) }
-                tmp.delete()
-                tempFile = null
-
-                val newMeta = MediaMeta(
-                    id = id,
-                    displayName = displayName,
-                    mimeType = mimeType,
-                    kind = kind,
-                    size = plainSize,
-                    addedAt = System.currentTimeMillis(),
-                    width = maxOf(probe.width, 0),
-                    height = maxOf(probe.height, 0),
-                    durationMs = probe.durationMs,
-                    folderId = folderId
-                )
-                mutex.withLock {
-                    val index = readIndexLocked()
-                    // 目标文件夹必须存在且同类型，否则退回未归类，避免挂到幽灵文件夹上
-                    val validFolder = folderId?.takeIf { fid ->
-                        index.folders.any { it.id == fid && it.kind == kind }
-                    }
-                    val stored = newMeta.copy(folderId = validFolder)
-                    writeIndexLocked(index.copy(items = index.items + stored))
-                    meta = stored
-                }
-                meta?.let { storedMeta ->
-                    if (storedMeta.width > 0 && storedMeta.height > 0) {
-                        dimCache[id] = storedMeta.width to storedMeta.height
-                    }
-                }
+                meta = importOne(uri, folderId, key)
                 imported++
-
                 // 确认落盘成功后才删除原文件，避免丢数据
                 if (deleteSource(uri)) deleted++ else notDeleted++
             } catch (e: UnsupportedMediaException) {
                 failed++
                 rejected.add(e.message ?: "不支持的文件")
-                tempFile?.delete()
-                assignedId?.let { imageFile(it).delete() }
             } catch (e: Exception) {
                 failed++
-                tempFile?.delete()
-                // 清掉可能写了一半的密文，避免留下没有元数据的孤儿文件
-                assignedId?.let { imageFile(it).delete() }
             }
             onProgress(index + 1, total, meta)
         }
@@ -344,15 +289,197 @@ class MediaRepository(private val context: Context) {
         ImportResult(imported, deleted, notDeleted, failed, rejected)
     }
 
+    /**
+     * 导入整个文件夹（SAF 目录树）：递归遍历所选目录，把里面能认出来的图片 / 音频 / 视频
+     * 全部导入，并**按原目录结构在库里建好对应的子文件夹**。
+     *
+     * 也就是说用户不必「先建文件夹再导入」：选中 `相册/2024/旅行`，库里就会长出同名层级。
+     * 目录里的非媒体文件（文档、压缩包、`.thumbnails` 之类）直接跳过，不计数、不下载。
+     *
+     * 文件夹是分类型的，所以同一层目录会按内容在各自分类下各建一个同名文件夹：
+     * 一个混放照片和视频的「旅行」会同时出现在「图片」和「视频」两个分类里。
+     *
+     * @param removeSource 导入成功后是否删除原文件；整目录导入时默认交给用户选，
+     *   因为这个动作会清空一整个目录，误操作代价太大。
+     */
+    suspend fun importTree(
+        treeUri: Uri,
+        baseFolderId: String? = null,
+        removeSource: Boolean = false,
+        onProgress: (done: Int, total: Int) -> Unit = { _, _ -> }
+    ): ImportResult = withContext(Dispatchers.IO) {
+        var imported = 0
+        var deleted = 0
+        var notDeleted = 0
+        var failed = 0
+        val rejected = mutableListOf<String>()
+
+        val key = try {
+            KeyVault.dataKey()
+        } catch (e: KeyUnavailableException) {
+            keyProblem = e.message
+            return@withContext ImportResult(0, 0, 0, 0)
+        } catch (e: Exception) {
+            keyProblem = "加密密钥暂不可用"
+            return@withContext ImportResult(0, 0, 0, 0)
+        }
+
+        val entries = collectTreeMedia(treeUri)
+        val total = entries.size
+        if (total == 0) {
+            return@withContext ImportResult(0, 0, 0, 0, listOf("这个文件夹里没有可导入的图片 / 音频 / 视频"))
+        }
+
+        // 只在用户正停留在某个文件夹里时，才把它当作镜像结构的落点（且要求类型一致）
+        val baseKind = baseFolderId?.let { fid ->
+            mutex.withLock { readIndexLocked().folders.firstOrNull { it.id == fid }?.kind }
+        }
+        val folderCache = HashMap<String, String?>()
+
+        suspend fun ensureFolder(kind: MediaKind, segments: List<String>): String? {
+            val cacheKey = kind.name + "/" + segments.joinToString("/")
+            if (folderCache.containsKey(cacheKey)) return folderCache[cacheKey]
+            val id = if (segments.isEmpty()) {
+                baseFolderId.takeIf { baseKind == kind }
+            } else {
+                val parent = ensureFolder(kind, segments.dropLast(1))
+                createFolderLocked(segments.last(), kind, parent)?.id
+            }
+            folderCache[cacheKey] = id
+            return id
+        }
+
+        entries.forEachIndexed { index, entry ->
+            try {
+                val kind = MediaProbe.kindOf(entry.mimeType, entry.displayName)
+                    ?: throw UnsupportedMediaException("不认识的文件类型：${entry.displayName}")
+                val targetFolder = ensureFolder(kind, entry.dirSegments)
+                importOne(entry.uri, targetFolder, key, entry.displayName, entry.mimeType)
+                imported++
+                if (removeSource) {
+                    if (deleteSource(entry.uri)) deleted++ else notDeleted++
+                }
+            } catch (e: UnsupportedMediaException) {
+                failed++
+                if (rejected.size < 8) rejected.add(e.message ?: "不支持的文件")
+            } catch (e: Exception) {
+                failed++
+            }
+            onProgress(index + 1, total)
+        }
+
+        ImportResult(imported, deleted, notDeleted, failed, rejected)
+    }
+
+    /**
+     * 导入单个文件：落临时文件 -> 探测 -> 加密 -> 写索引。
+     * 失败时自己清掉临时文件与半成品密文，再把异常抛给调用方决定怎么计数。
+     */
+    private suspend fun importOne(
+        uri: Uri,
+        folderId: String?,
+        key: SecretKey,
+        displayNameHint: String? = null,
+        mimeHint: String? = null
+    ): MediaMeta {
+        val displayName = displayNameHint
+            ?: queryDisplayName(uri)
+            ?: "媒体_${System.currentTimeMillis()}"
+        val mimeType = mimeHint?.takeIf { it.isNotEmpty() && it != "application/octet-stream" }
+            ?: context.contentResolver.getType(uri)?.takeIf { it != "application/octet-stream" }
+            ?: MediaProbe.mimeGuess(displayName)
+            ?: "application/octet-stream"
+        val kind = MediaProbe.kindOf(mimeType, displayName)
+            ?: throw UnsupportedMediaException("不认识的文件类型：$displayName")
+        val id = UUID.randomUUID().toString()
+        var tempFile: File? = null
+        try {
+            val tmp = File(imageDir, "$id.tmp")
+            tempFile = tmp
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                FileOutputStream(tmp).use { out ->
+                    input.copyTo(out, 64 * 1024)
+                    out.flush()
+                    out.fd.sync()
+                }
+            } ?: throw IllegalArgumentException("无法读取该文件")
+
+            if (tmp.length() == 0L) throw IllegalArgumentException("文件内容为空")
+            val plainSize = tmp.length()
+
+            // 先探测：解不了的编码在这里就被拦下，不会写进加密库
+            MediaProbe.ensureDecodable(tmp, kind)
+            val probe = MediaProbe.probe(tmp, kind, THUMB_SIZE)
+
+            // 流式加密（内存占用恒定），成功后明文只剩这几十毫秒的生命
+            EnvelopeCrypto.encryptFileToFile(key, tmp, imageFile(id))
+            probe.thumbnail?.let { saveThumb(id, it) }
+            tmp.delete()
+            tempFile = null
+
+            val newMeta = MediaMeta(
+                id = id,
+                displayName = displayName,
+                mimeType = mimeType,
+                kind = kind,
+                size = plainSize,
+                addedAt = System.currentTimeMillis(),
+                width = maxOf(probe.width, 0),
+                height = maxOf(probe.height, 0),
+                durationMs = probe.durationMs,
+                folderId = folderId
+            )
+            var stored = newMeta
+            mutex.withLock {
+                val index = readIndexLocked()
+                // 目标文件夹必须存在且同类型，否则退回未归类，避免挂到幽灵文件夹上
+                val validFolder = folderId?.takeIf { fid ->
+                    index.folders.any { it.id == fid && it.kind == kind }
+                }
+                stored = newMeta.copy(folderId = validFolder)
+                writeIndexLocked(index.copy(items = index.items + stored))
+            }
+            if (stored.width > 0 && stored.height > 0) {
+                dimCache[id] = stored.width to stored.height
+            }
+            return stored
+        } catch (e: Throwable) {
+            tempFile?.delete()
+            // 清掉可能写了一半的密文与缩略图，避免留下没有元数据的孤儿文件
+            imageFile(id).delete()
+            thumbFile(id).delete()
+            throw e
+        }
+    }
+
     // ---------------------------------------------------------------- 导出 / 改名 / 删除
 
     /**
-     * 导出：按块流式解密写出。
+     * 正在进行导出的文件 id。
+     *
+     * 导出是「先解一块、再写一块」的流式过程，中途把密文删掉会让后面的块直接读不到，
+     * 用户拿到一个半截文件还以为导出成功了。所以导出期间 id 落在这张表里，
+     * [delete] 会拒绝，界面据此把删除入口置灰。
+     */
+    private val exportingIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    fun isExporting(id: String): Boolean = id in exportingIds
+
+    /**
+     * 导出：按块流式解密写出，并按已写字节数回报进度。
      *
      * 以前是「整包解密成 ByteArray 再写」，对图片没问题，但视频动辄几百 MB 会直接 OOM，
      * 所以这里改成逐块写，内存占用与文件大小无关。
+     *
+     * @param onProgress 第一个参数是已写字节数，第二个是总字节数（未知时为 0）。
      */
-    suspend fun export(id: String, target: Uri): Boolean = withContext(Dispatchers.IO) {
+    suspend fun export(
+        id: String,
+        target: Uri,
+        onProgress: (written: Long, total: Long) -> Unit = { _, _ -> }
+    ): Boolean = withContext(Dispatchers.IO) {
+        // 同一个文件同时导两份既没意义，也会互相踩目标流
+        if (!exportingIds.add(id)) return@withContext false
         try {
             val key = KeyVault.dataKey()
             val out = context.contentResolver.openOutputStream(target) ?: return@withContext false
@@ -360,23 +487,45 @@ class MediaRepository(private val context: Context) {
                 val file = imageFile(id)
                 val header = Container.readHeader(file)
                 if (header != null) {
+                    val total = header.plainLength
+                    onProgress(0L, total)
+                    // 3 GB 的片子有 3000 多块：每块都回调一次会把主线程的进度条刷穿，
+                    // 所以按 1% 节流，界面上看不出区别，开销却小两个数量级。
+                    val step = (total / 100).coerceAtLeast(1L)
+                    var written = 0L
+                    var reported = 0L
                     Container.Reader(file, key, header).use { reader ->
                         for (block in 0 until header.blockCount) {
-                            sink.write(reader.readBlock(block))
+                            val plain = reader.readBlock(block)
+                            sink.write(plain)
+                            written += plain.size
+                            if (written - reported >= step || written >= total) {
+                                reported = written
+                                onProgress(written, total)
+                            }
                         }
                     }
                 } else if (file.exists()) {
+                    val total = file.length()
+                    onProgress(0L, total)
                     sink.write(file.readBytes())
+                    onProgress(total, total)
                 } else {
                     val legacy = legacyImageFile(id)
                     if (!legacy.exists()) return@withContext false
-                    sink.write(legacyCrypto.decrypt(legacy.readBytes()))
+                    val plain = legacyCrypto.decrypt(legacy.readBytes())
+                    onProgress(0L, plain.size.toLong())
+                    sink.write(plain)
+                    onProgress(plain.size.toLong(), plain.size.toLong())
                 }
                 sink.flush()
             }
             true
         } catch (e: Exception) {
             false
+        } finally {
+            // 无论成功失败都要放行，否则这个文件以后永远删不掉
+            exportingIds.remove(id)
         }
     }
 
@@ -399,6 +548,8 @@ class MediaRepository(private val context: Context) {
     }
 
     suspend fun delete(id: String): Boolean = withContext(Dispatchers.IO) {
+        // 导出中不允许删：密文一删，正在写的导出会断在半截
+        if (id in exportingIds) return@withContext false
         var ok = false
         mutex.withLock {
             val index = readIndexLocked()
@@ -421,22 +572,50 @@ class MediaRepository(private val context: Context) {
 
     // ---------------------------------------------------------------- 文件夹
 
-    suspend fun createFolder(name: String, kind: MediaKind): MediaFolder? = withContext(Dispatchers.IO) {
+    /**
+     * 新建文件夹。[parentId] 为空表示建在该分类的根层，否则建在指定文件夹下面，
+     * 于是文件夹可以像系统文件系统一样一层层套下去。
+     *
+     * 父文件夹必须存在且同类型，层级深度也有上限（[MAX_FOLDER_DEPTH]）：
+     * 无限套娃只会在手机小屏上把自己绕晕。
+     */
+    suspend fun createFolder(
+        name: String,
+        kind: MediaKind,
+        parentId: String? = null
+    ): MediaFolder? = withContext(Dispatchers.IO) {
         val trimmed = name.trim()
         if (trimmed.isEmpty()) return@withContext null
+        createFolderLocked(trimmed, kind, parentId)
+    }
+
+    private suspend fun createFolderLocked(
+        name: String,
+        kind: MediaKind,
+        parentId: String?
+    ): MediaFolder? {
         val folder = MediaFolder(
             id = UUID.randomUUID().toString(),
-            name = trimmed,
+            name = name,
             kind = kind,
-            createdAt = System.currentTimeMillis()
+            createdAt = System.currentTimeMillis(),
+            parentId = parentId
         )
-        mutex.withLock {
+        return mutex.withLock {
             val index = readIndexLocked()
-            // 同类型下重名不拦，用户可能想分两个「截图」；只保证 id 唯一
+            val parent = parentId?.let { pid -> index.folders.firstOrNull { it.id == pid } }
+            // 父文件夹被删掉 / 类型不符时不落盘，避免挂在一个看不见的节点上
+            if (parentId != null && (parent == null || parent.kind != kind)) return@withLock null
+            if (depthOf(index.folders, parentId) >= MAX_FOLDER_DEPTH) return@withLock null
+            // 同一位置下重名不拦，用户可能想分两个「截图」；只保证 id 唯一
             writeIndexLocked(index.copy(folders = index.folders + folder))
+            folder
         }
-        folder
     }
+
+    /** 从 [id] 往上数到顶层：顶层返回 0，每多一层 +1。用于限制嵌套深度。 */
+    private fun depthOf(folders: List<MediaFolder>, id: String?): Int =
+        FolderTree.depthOf(folders, id)
 
     suspend fun renameFolder(id: String, newName: String): Boolean = withContext(Dispatchers.IO) {
         val name = newName.trim()
@@ -455,25 +634,32 @@ class MediaRepository(private val context: Context) {
         ok
     }
 
-    /** 删除文件夹：里面的条目退回「未归类」，不删媒体本体。 */
+    /**
+     * 删除文件夹：连同它下面的子文件夹一起删除，
+     * 所有受影响的条目退回「未归类」，媒体本体一个都不动。
+     */
     suspend fun deleteFolder(id: String): Boolean = withContext(Dispatchers.IO) {
-        var ok = false
+        var removed = 0
         mutex.withLock {
             val index = readIndexLocked()
-            if (index.folders.any { it.id == id }) {
-                writeIndexLocked(
-                    index.copy(
-                        folders = index.folders.filterNot { it.id == id },
-                        items = index.items.map {
-                            if (it.folderId == id) it.copy(folderId = null) else it
-                        }
-                    )
+            if (index.folders.none { it.id == id }) return@withLock
+            val doomed = subtreeIds(index.folders, id)
+            writeIndexLocked(
+                index.copy(
+                    folders = index.folders.filterNot { it.id in doomed },
+                    items = index.items.map {
+                        if (it.folderId != null && it.folderId in doomed) it.copy(folderId = null) else it
+                    }
                 )
-                ok = true
-            }
+            )
+            removed = doomed.size
         }
-        ok
+        removed > 0
     }
+
+    /** [rootId] 及其所有后代的 id（含自身），删除整棵子树时用。 */
+    fun subtreeIds(folders: List<MediaFolder>, rootId: String): Set<String> =
+        FolderTree.subtreeIds(folders, rootId)
 
     /** 把条目移进 / 移出文件夹。目标文件夹不存在或类型不符时视为移出。 */
     suspend fun moveToFolder(mediaId: String, folderId: String?): Boolean = withContext(Dispatchers.IO) {
@@ -821,6 +1007,86 @@ class MediaRepository(private val context: Context) {
 
     // ---------------------------------------------------------------- 系统交互
 
+    /**
+     * 递归列出所选目录树里的媒体文件，只做「列目录」，不读文件内容，所以很快。
+     *
+     * 用 `DocumentsContract` 而不是 `DocumentFile`：少一个依赖，而且能一次查询拿全
+     * id / 名称 / MIME / 大小，不必每个文件再问一遍 provider。
+     *
+     * 跳过隐藏目录与隐藏文件（`.thumbnails`、`.trashed` 这类系统垃圾），
+     * 深度与总条数都有上限，防止误选根目录时把手机翻个底朝天。
+     */
+    private fun collectTreeMedia(treeUri: Uri): List<TreeMediaEntry> {
+        val rootId = try {
+            DocumentsContract.getTreeDocumentId(treeUri)
+        } catch (_: Exception) {
+            return emptyList()
+        }
+        val rootName = queryDocumentName(treeUri, rootId) ?: "导入的文件夹"
+        val result = ArrayList<TreeMediaEntry>()
+        val visited = HashSet<String>()
+
+        fun walk(docId: String, segments: List<String>, depth: Int) {
+            if (depth > MAX_TREE_DEPTH || result.size >= MAX_TREE_FILES) return
+            if (!visited.add(docId)) return
+
+            val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, docId)
+            val projection = arrayOf(
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_MIME_TYPE,
+                DocumentsContract.Document.COLUMN_SIZE
+            )
+            val cursor = try {
+                context.contentResolver.query(childrenUri, projection, null, null, null)
+            } catch (_: Exception) {
+                null
+            } ?: return
+
+            cursor.use { c ->
+                while (c.moveToNext() && result.size < MAX_TREE_FILES) {
+                    val childId = c.getString(0) ?: continue
+                    val name = c.getString(1) ?: continue
+                    val mime = c.getString(2) ?: ""
+                    if (name.startsWith(".")) continue
+
+                    if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                        walk(childId, segments + name, depth + 1)
+                        continue
+                    }
+                    // 空文件（0 字节）导进来也只会是一个打不开的条目，直接跳过
+                    if (!c.isNull(3) && c.getLong(3) <= 0L) continue
+                    if (MediaProbe.kindOf(mime, name) == null) continue
+                    result.add(
+                        TreeMediaEntry(
+                            uri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId),
+                            dirSegments = segments,
+                            displayName = name,
+                            mimeType = mime
+                        )
+                    )
+                }
+            }
+        }
+
+        // 根目录本身也作为一个层级：导入「相册/2024」后，库里就有一个 2024 文件夹
+        walk(rootId, listOf(rootName), 0)
+        return result
+    }
+
+    private fun queryDocumentName(treeUri: Uri, docId: String): String? {
+        val uri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+        return try {
+            context.contentResolver.query(
+                uri, arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME), null, null, null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) cursor.getString(0) else null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     private fun queryDisplayName(uri: Uri): String? {
         val projection = arrayOf(OpenableColumns.DISPLAY_NAME)
         val cursor: android.database.Cursor? = context.contentResolver.query(
@@ -884,7 +1150,9 @@ class MediaRepository(private val context: Context) {
                                     id = obj.getString("id"),
                                     name = obj.getString("name"),
                                     kind = MediaKind.fromName(obj.optString("kind", "")),
-                                    createdAt = obj.optLong("createdAt", 0L)
+                                    createdAt = obj.optLong("createdAt", 0L),
+                                    // 老索引里没有这个字段，读成「顶层文件夹」
+                                    parentId = obj.optString("parentId", "").takeIf { it.isNotEmpty() }
                                 )
                             )
                         }
@@ -933,6 +1201,8 @@ class MediaRepository(private val context: Context) {
                     put("name", folder.name)
                     put("kind", folder.kind.name)
                     put("createdAt", folder.createdAt)
+                    // 空字符串表示顶层，和 folderId 的写法保持一致
+                    put("parentId", folder.parentId ?: "")
                 }
             )
         }
@@ -970,5 +1240,12 @@ class MediaRepository(private val context: Context) {
     private companion object {
         const val THUMB_SIZE = 240
         const val PREVIEW_SIZE = 2048
+
+        /** 文件夹最多套多少层：手机屏幕上再深也没有可读性了。 */
+        const val MAX_FOLDER_DEPTH = 16
+
+        /** 整目录导入的遍历上限，避免误选存储根目录时卡死。 */
+        const val MAX_TREE_DEPTH = 12
+        const val MAX_TREE_FILES = 20_000
     }
 }

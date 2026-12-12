@@ -41,6 +41,15 @@ object Container {
     /** 默认块大小。1 MiB 在「seek 粒度」与「单次解密耗时」之间取平衡：AES 走硬件指令时约 1~3 ms。 */
     const val BLOCK_SIZE = 1 shl 20
 
+    /**
+     * 明文长度上限：1 TiB。
+     *
+     * 这里**不能**用 `Int.MAX_VALUE`：手机录的 4K 视频动辄 3~5 GB，一旦按 Int 卡上限，
+     * 整文件会被当成非法容器，播放页只会显示「无法播放」。块号与偏移全部按 Long 计算，
+     * 1 TiB / 1 MiB = 2^20 块也远没到 blockCount 的 Int 边界。
+     */
+    private const val MAX_PLAIN_LENGTH = 1_099_511_627_776L // 1 TiB
+
     const val TAG_LENGTH = 16
     private const val NONCE_PREFIX_LENGTH = 8
     private const val TRANSFORMATION = "AES/GCM/NoPadding"
@@ -114,15 +123,19 @@ object Container {
      *
      * 头部是明文、攻击者可改，所以每个字段都要落在合理范围再使用；
      * 并且「按头部算出来的文件长度」必须与实际长度一致，否则读到一半才发现缺块。
+     *
+     * 长度上限是 1 TiB 而不是 `Int.MAX_VALUE`：手机录的 4K 视频很容易超过 2 GB，
+     * 按 Int 卡会让整文件被当成非法容器（表现为「无法播放」）。字段本身是 8 字节，
+     * 块号与偏移也全程按 Long 算，只有「整段解到内存」那条路才需要 Int 限制（见 [wholeLengthOf]）。
      */
-    private fun parseHeader(buf: ByteArray, fileLength: Long): Header? {
+    internal fun parseHeader(buf: ByteArray, fileLength: Long): Header? {
         if (buf.size < HEADER_LENGTH) return null
         if (!buf.copyOfRange(0, MAGIC.size).contentEquals(MAGIC)) return null
 
         val blockSize = readInt(buf, 4)
         val plainLength = readLong(buf, 8)
         if (blockSize < 4096 || blockSize > 8 * 1024 * 1024) return null
-        if (plainLength < 0L || plainLength > Int.MAX_VALUE.toLong()) return null
+        if (plainLength < 0L || plainLength > MAX_PLAIN_LENGTH) return null
 
         val prefix = ByteArray(NONCE_PREFIX_LENGTH)
         System.arraycopy(buf, 16, prefix, 0, NONCE_PREFIX_LENGTH)
@@ -172,7 +185,7 @@ object Container {
     fun decryptBytes(key: SecretKey, data: ByteArray): ByteArray {
         val header = parseHeader(data, data.size.toLong())
             ?: throw IllegalArgumentException("不是有效的 TG02 容器")
-        val out = ByteArray(header.plainLength.toInt())
+        val out = ByteArray(wholeLengthOf(header))
         var cursor = HEADER_LENGTH
         for (block in 0 until header.blockCount) {
             val plainSize = header.plainSizeOf(block)
@@ -245,7 +258,7 @@ object Container {
 
     /** 整文件解密。只用于图片这类「必须整张进内存」的场景，媒体请用 [Reader.readBlock]。 */
     fun decryptWhole(key: SecretKey, file: File, header: Header): ByteArray {
-        val out = ByteArray(header.plainLength.toInt())
+        val out = ByteArray(wholeLengthOf(header))
         Reader(file, key, header).use { reader ->
             for (block in 0 until header.blockCount) {
                 val plain = reader.readBlock(block)
@@ -299,6 +312,18 @@ object Container {
     }
 
     // ---------------------------------------------------------------- 内部
+
+    /**
+     * 「整段解到内存」只发生在图片、缩略图这类小对象上。
+     * 超过 2 GB 的媒体必须走 [Reader] 逐块读，这里直接给出能看懂的错误，
+     * 而不是让 `toInt()` 悄悄溢出成一个负数长度。
+     */
+    private fun wholeLengthOf(header: Header): Int {
+        if (header.plainLength > Int.MAX_VALUE.toLong()) {
+            throw IllegalArgumentException("文件过大（${header.plainLength} 字节），不能整段读到内存")
+        }
+        return header.plainLength.toInt()
+    }
 
     private fun ivFor(prefix: ByteArray, block: Int): ByteArray =
         ByteArray(12).also { iv ->

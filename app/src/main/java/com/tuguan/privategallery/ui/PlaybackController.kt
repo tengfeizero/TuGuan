@@ -49,6 +49,61 @@ class PlaybackController(private val context: Context) {
     /** 是否已经挂了播放器（可能还在 prepare 中）。用来避免准备过程中被重复点击又开一路。 */
     val attached: Boolean get() = player != null
 
+    /** 视频原始宽高（按旋转标记校正过），用来算「铺满屏幕」的缩放方式。 */
+    private var videoWidth = 0
+    private var videoHeight = 0
+
+    /** 显示区域的宽高比（宽 / 高）。全屏播放时就是整块屏幕的宽高比。 */
+    private var displayAspect = 0f
+
+    /** 用户手动指定的铺法：null = 按「画面比例 vs 屏幕比例」自动判断。 */
+    private var forcedFill: Boolean? = null
+
+    /** 当前是否在「裁切铺满」。控制条上的按钮文案跟着它变。 */
+    var isCropping by mutableStateOf(false)
+        private set
+
+    /**
+     * 告诉播放器「画面要铺在这块多大比例的区域里」。
+     *
+     * 只靠 `SCALE_TO_FIT` 会在上下或左右留黑边：手机录的全屏视频（和屏幕同比例）
+     * 一旦因为状态栏、导航栏、或者容器尺寸差一点点，就会缩成居中的一小块。
+     * 所以这里按「视频比例 vs 显示区域比例」选缩放模式，见 [applyScalingMode]。
+     */
+    fun setDisplayAspect(aspect: Float) {
+        if (aspect <= 0f || !aspect.isFinite()) return
+        displayAspect = aspect
+        applyScalingMode()
+    }
+
+    /**
+     * 手动强制铺满 / 适应。自动判断对「16:9 竖着录的视频」这类比例差得远的情况会选适应，
+     * 用户如果就是想裁掉两边铺满，按一下按钮即可，不用再猜我们的规则。
+     */
+    fun setFillMode(fill: Boolean?) {
+        forcedFill = fill
+        applyScalingMode()
+    }
+
+    /**
+     * 宽高比几乎一致（差在 12% 内）就裁切铺满，多出来的边角裁掉也比留黑边好看；
+     * 横屏片、方图这类比例差得远的一律等比适应，免得把画面裁掉一大截。
+     */
+    private fun applyScalingMode() {
+        val mp = player ?: return
+        if (videoWidth <= 0 || videoHeight <= 0 || displayAspect <= 0f) return
+        val videoAspect = videoWidth.toFloat() / videoHeight
+        val ratio = videoAspect / displayAspect
+        val crop = forcedFill ?: (ratio in 0.88f..1.14f)
+        val mode = if (crop) {
+            MediaPlayer.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING
+        } else {
+            MediaPlayer.VIDEO_SCALING_MODE_SCALE_TO_FIT
+        }
+        isCropping = crop
+        runCatching { mp.setVideoScalingMode(mode) }
+    }
+
     fun play(
         meta: MediaMeta,
         dataSource: DecryptingMediaSource,
@@ -78,16 +133,26 @@ class PlaybackController(private val context: Context) {
 
         val mp = MediaPlayer()
         player = mp
+        videoWidth = meta.width
+        videoHeight = meta.height
         try {
             mp.setAudioAttributes(attributes)
             surface?.let { mp.setSurface(it) }
             mp.setDataSource(dataSource)
+            mp.setOnVideoSizeChangedListener { _, width, height ->
+                // 以解码器给出的真实尺寸为准（元数据里的可能带旋转或干脆缺失）
+                if (width > 0 && height > 0) {
+                    videoWidth = width
+                    videoHeight = height
+                    applyScalingMode()
+                }
+            }
             mp.setOnPreparedListener {
                 prepared = true
                 if (it.duration > 0) durationMs = it.duration.toLong()
                 if (meta.isVideo) {
-                    // 视频保持比例居中，不要被 SurfaceView 拉变形
-                    it.setVideoScalingMode(MediaPlayer.VIDEO_SCALING_MODE_SCALE_TO_FIT)
+                    // 视频保持比例：比例接近屏幕就居中裁切铺满，差得多就等比适应
+                    applyScalingMode()
                 }
                 if (startAtMs > 0L) {
                     val target = startAtMs.coerceAtMost(durationMs.coerceAtLeast(0L))

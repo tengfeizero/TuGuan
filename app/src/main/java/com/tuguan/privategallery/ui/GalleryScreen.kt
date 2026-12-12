@@ -86,6 +86,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.tuguan.privategallery.data.FolderTree
 import com.tuguan.privategallery.data.MediaFolder
 import com.tuguan.privategallery.data.MediaKind
 import com.tuguan.privategallery.data.MediaMeta
@@ -126,33 +127,56 @@ fun GalleryScreen(
     val folders by vm.folders.collectAsState()
     val message by vm.message.collectAsState()
     val importing by vm.importing.collectAsState()
+    val exporting by vm.exporting.collectAsState()
 
     var filter by remember { mutableStateOf(GalleryFilter.IMAGE) }
-    // 当前进入的文件夹；空表示该分类下的「未归类」根层
-    var openFolderId by remember { mutableStateOf<String?>(null) }
+    // 当前位置：从分类根到当前文件夹的一串 id，空表示停在根层（未归类）
+    var folderPath by remember { mutableStateOf<List<String>>(emptyList()) }
     // 换分类 tab 时退回根层，避免停留在另一类型的文件夹里
-    LaunchedEffect(filter) { openFolderId = null }
+    LaunchedEffect(filter) { folderPath = emptyList() }
 
     // 导入三选：图片、音频、视频。SAF 允许一次给多个 MIME；在文件夹里导入就直接归档
     val importLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
-        if (uris.isNotEmpty()) vm.import(uris, openFolderId)
+        if (uris.isNotEmpty()) vm.import(uris, folderPath.lastOrNull())
     }
     val importMimeTypes = arrayOf("image/*", "audio/*", "video/*")
 
-    val currentKind = filter.toMediaKind()
-    val folderList = remember(folders, currentKind) {
-        folders.filter { it.kind == currentKind }
-    }
-    val openFolder = remember(folderList, openFolderId) {
-        openFolderId?.let { id -> folderList.firstOrNull { it.id == id } }
-    }
-    val visible = remember(media, currentKind, openFolderId) {
-        media.filter { meta ->
-            filter.accepts(meta.kind) &&
-                if (openFolderId == null) meta.folderId == null else meta.folderId == openFolderId
+    // 整目录导入：选一个目录，按原目录结构自动建好子文件夹
+    var pendingTreeUri by remember { mutableStateOf<android.net.Uri?>(null) }
+    var showTreeImportDialog by remember { mutableStateOf(false) }
+    val treeLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) {
+            pendingTreeUri = uri
+            showTreeImportDialog = true
         }
+    }
+
+    val currentKind = filter.toMediaKind()
+    val folderList = remember(folders, currentKind) { folders.filter { it.kind == currentKind } }
+    // 文件夹被删（或整棵树被删）之后，路径里会残留已不存在的 id，及时裁到第一个断点
+    LaunchedEffect(folderList) {
+        val alive = folderList.mapTo(HashSet()) { it.id }
+        if (folderPath.any { it !in alive }) {
+            folderPath = folderPath.takeWhile { it in alive }
+        }
+    }
+    val currentFolderId = folderPath.lastOrNull()
+    val currentFolder = remember(folderList, currentFolderId) {
+        currentFolderId?.let { id -> folderList.firstOrNull { it.id == id } }
+    }
+    val pathNames = remember(folderList, folderPath) {
+        folderPath.mapNotNull { id -> folderList.firstOrNull { it.id == id }?.name }
+    }
+    // 同层只列出直接子文件夹，和系统的文件系统一致
+    val subFolders = remember(folderList, currentFolderId) {
+        folderList.filter { it.parentId == currentFolderId }.sortedBy { it.name }
+    }
+    val visible = remember(media, currentKind, currentFolderId) {
+        media.filter { meta -> filter.accepts(meta.kind) && meta.folderId == currentFolderId }
     }
     // 查看页/播放页的上一张、下一张只在当前浏览范围里走
     val images = remember(visible) { visible.filter { it.kind == MediaKind.IMAGE } }
@@ -164,7 +188,7 @@ fun GalleryScreen(
 
     fun finishExport(uri: android.net.Uri?) {
         val meta = pendingExport
-        if (uri != null && meta != null) vm.export(meta.id, uri)
+        if (uri != null && meta != null) vm.export(meta.id, uri, meta.displayName)
         pendingExport = null
     }
 
@@ -199,6 +223,8 @@ fun GalleryScreen(
     var renameFolderTarget by remember { mutableStateOf<MediaFolder?>(null) }
     var renameFolderText by remember { mutableStateOf("") }
     var deleteFolderTarget by remember { mutableStateOf<MediaFolder?>(null) }
+    var importMenuOpen by remember { mutableStateOf(false) }
+    var moreMenuOpen by remember { mutableStateOf(false) }
 
     val snackbarHostState = remember { SnackbarHostState() }
     LaunchedEffect(message) {
@@ -212,13 +238,31 @@ fun GalleryScreen(
         containerColor = WeChatColors.Background,
         topBar = {
             TopAppBar(
-                title = { Text(openFolder?.name ?: "图管") },
+                title = {
+                    Column {
+                        Text(
+                            text = currentFolder?.name ?: "图管",
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        // 层级路径，像文件管理器一样一眼看出自己在第几层
+                        if (pathNames.isNotEmpty()) {
+                            Text(
+                                text = (listOf("图管") + pathNames).joinToString(" / "),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = WeChatColors.TextSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                },
                 navigationIcon = {
-                    if (openFolder != null) {
-                        IconButton(onClick = { openFolderId = null }) {
+                    if (currentFolder != null) {
+                        IconButton(onClick = { folderPath = folderPath.dropLast(1) }) {
                             Icon(
                                 Icons.Filled.ArrowBack,
-                                contentDescription = "返回",
+                                contentDescription = "返回上一层",
                                 modifier = Modifier.size(22.dp)
                             )
                         }
@@ -231,39 +275,93 @@ fun GalleryScreen(
                     navigationIconContentColor = WeChatColors.TextPrimary
                 ),
                 actions = {
-                    if (filter == GalleryFilter.IMAGE && images.isNotEmpty()) {
-                        IconButton(onClick = { slideshowStart = 0 }) {
+                    // 导入两种入口：挑文件（可多选）或挑整个目录（按原结构建文件夹）
+                    Box {
+                        IconButton(onClick = { importMenuOpen = true }) {
                             Icon(
-                                Icons.Filled.Slideshow,
-                                contentDescription = "幻灯片",
+                                Icons.Filled.Add,
+                                contentDescription = "导入",
                                 modifier = Modifier.size(22.dp)
                             )
                         }
+                        DropdownMenu(
+                            expanded = importMenuOpen,
+                            onDismissRequest = { importMenuOpen = false }
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("导入文件") },
+                                onClick = {
+                                    importMenuOpen = false
+                                    importLauncher.launch(importMimeTypes)
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("导入整个文件夹") },
+                                onClick = {
+                                    importMenuOpen = false
+                                    treeLauncher.launch(null)
+                                }
+                            )
+                        }
                     }
-                    IconButton(onClick = { importLauncher.launch(importMimeTypes) }) {
+                    IconButton(onClick = {
+                        newFolderText = ""
+                        showNewFolderDialog = true
+                    }) {
                         Icon(
-                            Icons.Filled.Add,
-                            contentDescription = "导入",
+                            Icons.Filled.CreateNewFolder,
+                            contentDescription = if (currentFolder == null) "新建文件夹" else "新建子文件夹",
                             modifier = Modifier.size(22.dp)
                         )
                     }
-                    if (openFolder == null) {
-                        IconButton(onClick = {
-                            newFolderText = ""
-                            showNewFolderDialog = true
-                        }) {
-                            Icon(
-                                Icons.Filled.CreateNewFolder,
-                                contentDescription = "新建文件夹",
-                                modifier = Modifier.size(22.dp)
-                            )
-                        }
-                    }
+                    // 锁定留在外面：需要时一键就走，不藏在菜单里
                     IconButton(onClick = onLock) {
                         Icon(Icons.Filled.Lock, contentDescription = "锁定", modifier = Modifier.size(22.dp))
                     }
-                    IconButton(onClick = onOpenSecuritySettings) {
-                        Icon(Icons.Filled.Settings, contentDescription = "设置", modifier = Modifier.size(22.dp))
+                    // 其余收进「更多」：顶栏图标太多会把层级路径挤没
+                    Box {
+                        IconButton(onClick = { moreMenuOpen = true }) {
+                            Icon(
+                                Icons.Filled.MoreVert,
+                                contentDescription = "更多",
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = moreMenuOpen,
+                            onDismissRequest = { moreMenuOpen = false }
+                        ) {
+                            if (filter == GalleryFilter.IMAGE && images.isNotEmpty()) {
+                                DropdownMenuItem(
+                                    text = { Text("幻灯片") },
+                                    leadingIcon = {
+                                        Icon(
+                                            Icons.Filled.Slideshow,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    },
+                                    onClick = {
+                                        moreMenuOpen = false
+                                        slideshowStart = 0
+                                    }
+                                )
+                            }
+                            DropdownMenuItem(
+                                text = { Text("安全设置") },
+                                leadingIcon = {
+                                    Icon(
+                                        Icons.Filled.Settings,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                },
+                                onClick = {
+                                    moreMenuOpen = false
+                                    onOpenSecuritySettings()
+                                }
+                            )
+                        }
                     }
                 }
             )
@@ -314,75 +412,45 @@ fun GalleryScreen(
             importing?.let { progress ->
                 ImportProgressBanner(progress)
             }
+            exporting?.let { progress ->
+                ExportProgressBanner(progress)
+            }
             Divider(color = WeChatColors.Divider, thickness = 0.5.dp)
 
-            if (openFolder == null) {
-                // 根层：文件夹在前，再是未归类条目。
-                // 空库时也要能看见文件夹，不能整页占成 EmptyState。
-                LazyColumn(modifier = Modifier.fillMaxSize()) {
-                    items(folderList, key = { "folder:${it.id}" }) { folder ->
-                        FolderListItem(
-                            folder = folder,
-                            count = media.count { it.folderId == folder.id },
-                            onOpen = { openFolderId = folder.id },
-                            onRename = {
-                                renameFolderTarget = folder
-                                renameFolderText = folder.name
-                            },
-                            onDelete = { deleteFolderTarget = folder }
-                        )
-                    }
-                    items(visible, key = { it.id }) { meta ->
-                        MediaListItem(
-                            meta = meta,
-                            vm = vm,
-                            onClick = { opened = meta },
-                            onRename = {
-                                renameTarget = meta
-                                renameText = meta.displayName
-                            },
-                            onMove = { moveTarget = meta },
-                            onExport = { startExport(meta) },
-                            onDelete = { deleteTarget = meta }
-                        )
-                    }
-                    if (folderList.isEmpty() && visible.isEmpty()) {
-                        item(key = "empty") {
-                            EmptyCategoryHint()
-                        }
-                    }
+            // 文件夹在前、本层条目在后：和系统的文件列表一个节奏。
+            // 空库时也要能看见文件夹，不能整页占成 EmptyState。
+            LazyColumn(modifier = Modifier.fillMaxSize()) {
+                items(subFolders, key = { "folder:${it.id}" }) { folder ->
+                    FolderListItem(
+                        folder = folder,
+                        fileCount = media.count { it.folderId == folder.id },
+                        subFolderCount = folderList.count { it.parentId == folder.id },
+                        onOpen = { folderPath = folderPath + folder.id },
+                        onRename = {
+                            renameFolderTarget = folder
+                            renameFolderText = folder.name
+                        },
+                        onDelete = { deleteFolderTarget = folder }
+                    )
                 }
-            } else {
-                LazyColumn(modifier = Modifier.fillMaxSize()) {
-                    items(visible, key = { it.id }) { meta ->
-                        MediaListItem(
-                            meta = meta,
-                            vm = vm,
-                            onClick = { opened = meta },
-                            onRename = {
-                                renameTarget = meta
-                                renameText = meta.displayName
-                            },
-                            onMove = { moveTarget = meta },
-                            onExport = { startExport(meta) },
-                            onDelete = { deleteTarget = meta }
-                        )
-                    }
-                    if (visible.isEmpty()) {
-                        item(key = "empty") {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(vertical = 48.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text(
-                                    text = "这个文件夹里还没有内容",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = WeChatColors.TextSecondary
-                                )
-                            }
-                        }
+                items(visible, key = { it.id }) { meta ->
+                    MediaListItem(
+                        meta = meta,
+                        vm = vm,
+                        exporting = exporting?.id == meta.id,
+                        onClick = { opened = meta },
+                        onRename = {
+                            renameTarget = meta
+                            renameText = meta.displayName
+                        },
+                        onMove = { moveTarget = meta },
+                        onExport = { startExport(meta) },
+                        onDelete = { deleteTarget = meta }
+                    )
+                }
+                if (subFolders.isEmpty() && visible.isEmpty()) {
+                    item(key = "empty") {
+                        EmptyCategoryHint(isRoot = currentFolder == null)
                     }
                 }
             }
@@ -398,6 +466,7 @@ fun GalleryScreen(
                         images = images,
                         index = listIndex,
                         vm = vm,
+                        exporting = exporting,
                         onClose = { opened = null },
                         onIndexChange = { opened = images[it] },
                         onSlideshow = { slideshowStart = listIndex },
@@ -481,19 +550,36 @@ fun GalleryScreen(
     }
 
     deleteTarget?.let { target ->
+        // 对话框可能比导出任务开得更早，这里再核一次状态，别让用户点了个「假」删除
+        val blockedByExport = exporting?.id == target.id
         AlertDialog(
             onDismissRequest = { deleteTarget = null },
             containerColor = WeChatColors.Surface,
             title = { Text("删除", style = MaterialTheme.typography.titleMedium) },
-            text = { Text("删除后无法恢复", style = MaterialTheme.typography.bodyMedium) },
+            text = {
+                Text(
+                    if (blockedByExport) {
+                        "这条文件正在导出，导出完成后才能删除，否则会得到一个不完整的文件。"
+                    } else {
+                        "删除后无法恢复"
+                    },
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            },
             confirmButton = {
                 TextButton(
+                    enabled = !blockedByExport,
                     onClick = {
                         vm.delete(target.id)
                         if (opened?.id == target.id) opened = null
                         deleteTarget = null
                     }
-                ) { Text("删除", color = WeChatColors.Red) }
+                ) {
+                    Text(
+                        "删除",
+                        color = if (blockedByExport) WeChatColors.TextSecondary else WeChatColors.Red
+                    )
+                }
             },
             dismissButton = {
                 TextButton(onClick = { deleteTarget = null }) {
@@ -507,27 +593,42 @@ fun GalleryScreen(
         AlertDialog(
             onDismissRequest = { showNewFolderDialog = false },
             containerColor = WeChatColors.Surface,
-            title = { Text("新建文件夹", style = MaterialTheme.typography.titleMedium) },
-            text = {
-                TextField(
-                    value = newFolderText,
-                    onValueChange = { newFolderText = it },
-                    singleLine = true,
-                    placeholder = { Text("文件夹名称") },
-                    colors = TextFieldDefaults.colors(
-                        focusedContainerColor = WeChatColors.Surface,
-                        unfocusedContainerColor = WeChatColors.Surface,
-                        focusedIndicatorColor = WeChatColors.Green,
-                        unfocusedIndicatorColor = WeChatColors.Divider
-                    )
+            title = {
+                Text(
+                    text = if (currentFolder == null) "新建文件夹" else "新建子文件夹",
+                    style = MaterialTheme.typography.titleMedium
                 )
+            },
+            text = {
+                Column {
+                    if (currentFolder != null) {
+                        Text(
+                            text = "建在「${pathNames.joinToString(" / ")}」里面",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = WeChatColors.TextSecondary
+                        )
+                        Spacer(Modifier.height(8.dp))
+                    }
+                    TextField(
+                        value = newFolderText,
+                        onValueChange = { newFolderText = it },
+                        singleLine = true,
+                        placeholder = { Text("文件夹名称") },
+                        colors = TextFieldDefaults.colors(
+                            focusedContainerColor = WeChatColors.Surface,
+                            unfocusedContainerColor = WeChatColors.Surface,
+                            focusedIndicatorColor = WeChatColors.Green,
+                            unfocusedIndicatorColor = WeChatColors.Divider
+                        )
+                    )
+                }
             },
             confirmButton = {
                 TextButton(
                     onClick = {
                         val name = newFolderText.trim()
                         if (name.isNotEmpty()) {
-                            vm.createFolder(name, currentKind)
+                            vm.createFolder(name, currentKind, currentFolderId)
                             showNewFolderDialog = false
                         }
                     }
@@ -577,13 +678,18 @@ fun GalleryScreen(
     }
 
     deleteFolderTarget?.let { target ->
+        val subtree = remember(target.id, folders) { vm.folderSubtreeIds(target.id) }
+        val affectedFiles = remember(subtree, media) {
+            media.count { it.folderId != null && it.folderId in subtree }
+        }
         AlertDialog(
             onDismissRequest = { deleteFolderTarget = null },
             containerColor = WeChatColors.Surface,
             title = { Text("删除文件夹", style = MaterialTheme.typography.titleMedium) },
             text = {
                 Text(
-                    "只删除文件夹，里面的 ${media.count { it.folderId == target.id }} 个文件会退回「未归类」",
+                    "「${target.name}」及其下的 ${(subtree.size - 1).coerceAtLeast(0)} 个子文件夹会被删除，" +
+                        "里面 $affectedFiles 个文件会退回「未归类」。媒体文件本身不会被删除。",
                     style = MaterialTheme.typography.bodyMedium
                 )
             },
@@ -591,7 +697,6 @@ fun GalleryScreen(
                 TextButton(
                     onClick = {
                         vm.deleteFolder(target.id)
-                        if (openFolderId == target.id) openFolderId = null
                         deleteFolderTarget = null
                     }
                 ) { Text("删除", color = WeChatColors.Red) }
@@ -599,6 +704,47 @@ fun GalleryScreen(
             dismissButton = {
                 TextButton(onClick = { deleteFolderTarget = null }) {
                     Text("取消", color = WeChatColors.TextSecondary)
+                }
+            }
+        )
+    }
+
+    // 整目录导入前的确认：说明会按原结构建文件夹，并让用户决定原文件怎么处理
+    if (showTreeImportDialog && pendingTreeUri != null) {
+        val treeUri = pendingTreeUri!!
+        AlertDialog(
+            onDismissRequest = { showTreeImportDialog = false; pendingTreeUri = null },
+            containerColor = WeChatColors.Surface,
+            title = { Text("导入整个文件夹", style = MaterialTheme.typography.titleMedium) },
+            text = {
+                Text(
+                    "会递归导入所选文件夹里的图片、音频、视频，并按原目录结构自动建好子文件夹，" +
+                        "不用事先建文件夹。文档、压缩包等不支持的文件会跳过。\n\n" +
+                        "原文件怎么处理？「仅导入」会保留它们；「导入并删除原文件」会在每个文件确认落盘后删掉源文件。",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showTreeImportDialog = false
+                        pendingTreeUri = null
+                        vm.importFolder(treeUri, currentFolderId, deleteSource = false)
+                    }
+                ) { Text("仅导入", color = WeChatColors.Green) }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(onClick = { showTreeImportDialog = false; pendingTreeUri = null }) {
+                        Text("取消", color = WeChatColors.TextSecondary)
+                    }
+                    TextButton(
+                        onClick = {
+                            showTreeImportDialog = false
+                            pendingTreeUri = null
+                            vm.importFolder(treeUri, currentFolderId, deleteSource = true)
+                        }
+                    ) { Text("导入并删除原文件", color = WeChatColors.Red) }
                 }
             }
         )
@@ -619,7 +765,7 @@ fun GalleryScreen(
 
 /** 空分类提示：入口都在顶栏，这里只留轻提示。 */
 @Composable
-private fun EmptyCategoryHint() {
+private fun EmptyCategoryHint(isRoot: Boolean) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -627,13 +773,13 @@ private fun EmptyCategoryHint() {
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Text(
-            text = "这个分类里还没有内容",
+            text = if (isRoot) "这个分类里还没有内容" else "这个文件夹里还没有内容",
             style = MaterialTheme.typography.bodyMedium,
             color = WeChatColors.TextSecondary
         )
         Spacer(Modifier.height(6.dp))
         Text(
-            text = "用顶栏「+」导入，或先建一个文件夹来归纳",
+            text = "用顶栏「+」导入文件或整个文件夹，也可以在里面继续建子文件夹",
             style = MaterialTheme.typography.bodySmall,
             color = WeChatColors.TextSecondary
         )
@@ -647,7 +793,8 @@ private fun EmptyCategoryHint() {
 @Composable
 private fun FolderListItem(
     folder: MediaFolder,
-    count: Int,
+    fileCount: Int,
+    subFolderCount: Int,
     onOpen: () -> Unit,
     onRename: () -> Unit,
     onDelete: () -> Unit
@@ -690,7 +837,10 @@ private fun FolderListItem(
                 )
                 Spacer(Modifier.height(2.dp))
                 Text(
-                    text = "$count 个文件",
+                    text = buildString {
+                        append("$fileCount 个文件")
+                        if (subFolderCount > 0) append(" · $subFolderCount 个子文件夹")
+                    },
                     color = WeChatColors.TextSecondary,
                     style = MaterialTheme.typography.bodySmall
                 )
@@ -736,7 +886,7 @@ private fun FolderListItem(
     }
 }
 
-/** 「移动到文件夹」对话框：同类型文件夹列表 + 退回未归类。 */
+/** 「移动到文件夹」对话框：同类型文件夹（带完整层级路径）+ 退回未归类。 */
 @Composable
 private fun MoveToFolderDialog(
     folders: List<MediaFolder>,
@@ -744,6 +894,11 @@ private fun MoveToFolderDialog(
     onDismiss: () -> Unit,
     onMove: (String?) -> Unit
 ) {
+    // 多层之后光看文件夹名会分不清「2024/旅行」和「2025/旅行」，这里一律显示完整路径
+    val ordered = remember(folders) {
+        folders.map { it to folderPathLabel(folders, it) }.sortedBy { it.second }
+    }
+
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = WeChatColors.Surface,
@@ -760,7 +915,7 @@ private fun MoveToFolderDialog(
                         modifier = Modifier.fillMaxWidth()
                     )
                 }
-                folders.forEach { folder ->
+                ordered.forEach { (folder, label) ->
                     TextButton(
                         onClick = { onMove(folder.id) },
                         modifier = Modifier.fillMaxWidth()
@@ -777,7 +932,7 @@ private fun MoveToFolderDialog(
                             )
                             Spacer(Modifier.width(8.dp))
                             Text(
-                                text = folder.name,
+                                text = label,
                                 color = if (folder.id == currentFolderId) WeChatColors.Green else WeChatColors.TextPrimary,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
@@ -803,6 +958,12 @@ private fun MoveToFolderDialog(
     )
 }
 
+/** 文件夹的完整层级路径，例如 `2024 / 旅行 / 海边`。有环也不会死循环。 */
+private fun folderPathLabel(folders: List<MediaFolder>, folder: MediaFolder): String =
+    FolderTree.pathTo(folders, folder.id)
+        .joinToString(" / ") { it.name }
+        .ifEmpty { folder.name }
+
 /**
  * 微信列表行：缩略图 + 名称/元信息，行内操作收进「更多」菜单。
  * 视频缩略图带时长角标和播放三角，音频没有封面时用音符图标。
@@ -811,6 +972,7 @@ private fun MoveToFolderDialog(
 private fun MediaListItem(
     meta: MediaMeta,
     vm: GalleryViewModel,
+    exporting: Boolean = false,
     onClick: () -> Unit,
     onRename: () -> Unit,
     onMove: () -> Unit,
@@ -899,8 +1061,9 @@ private fun MediaListItem(
                 )
                 Spacer(Modifier.height(2.dp))
                 Text(
-                    text = metaInfo(meta),
-                    color = WeChatColors.TextSecondary,
+                    // 导出中的条目直接把状态顶到这里：用户不必去猜为什么删不掉
+                    text = if (exporting) "正在导出…" else metaInfo(meta),
+                    color = if (exporting) WeChatColors.Green else WeChatColors.TextSecondary,
                     style = MaterialTheme.typography.bodySmall
                 )
             }
@@ -941,15 +1104,22 @@ private fun MediaListItem(
                         onClick = { menuOpen = false; onExport() }
                     )
                     DropdownMenuItem(
-                        text = { Text("删除", color = WeChatColors.Red) },
+                        text = {
+                            Text(
+                                text = if (exporting) "正在导出，无法删除" else "删除",
+                                color = if (exporting) WeChatColors.TextSecondary else WeChatColors.Red
+                            )
+                        },
                         leadingIcon = {
                             Icon(
                                 Icons.Filled.Delete,
                                 contentDescription = null,
-                                tint = WeChatColors.Red,
+                                tint = if (exporting) WeChatColors.TextSecondary else WeChatColors.Red,
                                 modifier = Modifier.size(18.dp)
                             )
                         },
+                        // 导出过程中把源文件抽走，用户只会拿到一个半截文件
+                        enabled = !exporting,
                         onClick = { menuOpen = false; onDelete() }
                     )
                 }
@@ -971,10 +1141,15 @@ private fun metaInfo(meta: MediaMeta): String {
     return if (duration.isEmpty()) "$size · $date" else "$size · $duration · $date"
 }
 
-/** 导入进行中的细进度条，逐条推进，列表同步长出新条目。 */
+/**
+ * 导出进行中的细进度条。
+ *
+ * 导出大视频时进度条会持续走好几十秒，这期间用户最容易去点「删除」，
+ * 所以横幅里直接把「正在导出哪一条、多少、期间不能删」讲清楚。
+ */
 @Composable
-private fun ImportProgressBanner(progress: ImportingState) {
-    val fraction = (progress.done.toFloat() / progress.total.coerceAtLeast(1)).coerceIn(0f, 1f)
+private fun ExportProgressBanner(progress: ExportingState) {
+    val ready = progress.total > 0L
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -983,16 +1158,73 @@ private fun ImportProgressBanner(progress: ImportingState) {
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
-                text = "正在导入 ${progress.done}/${progress.total}",
+                text = "正在导出「${progress.name}」",
+                style = MaterialTheme.typography.bodySmall,
+                color = WeChatColors.TextPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            Text(
+                text = if (ready) "${(progress.fraction * 100).toInt()}%" else "准备中",
+                style = MaterialTheme.typography.bodySmall,
+                color = WeChatColors.TextSecondary
+            )
+        }
+        Spacer(Modifier.height(6.dp))
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(2.dp)
+                .clip(RoundedCornerShape(1.dp))
+                .background(WeChatColors.Divider)
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(progress.fraction)
+                    .fillMaxHeight()
+                    .background(WeChatColors.Green)
+            )
+        }
+        Spacer(Modifier.height(6.dp))
+        Text(
+            text = "导出完成前这条文件无法删除",
+            style = MaterialTheme.typography.labelSmall,
+            color = WeChatColors.TextSecondary
+        )
+    }
+}
+
+/** 导入进行中的细进度条，逐条推进，列表同步长出新条目。 */
+@Composable
+private fun ImportProgressBanner(progress: ImportingState) {
+    // 整目录导入要先扫一遍目录才知道总数，这期间 total 为 0
+    val hasTotal = progress.total > 0
+    val fraction = if (hasTotal) {
+        (progress.done.toFloat() / progress.total).coerceIn(0f, 1f)
+    } else {
+        0f
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(WeChatColors.Surface)
+            .padding(horizontal = 16.dp, vertical = 10.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = if (hasTotal) "正在导入 ${progress.done}/${progress.total}" else "正在扫描文件夹…",
                 style = MaterialTheme.typography.bodySmall,
                 color = WeChatColors.TextSecondary,
                 modifier = Modifier.weight(1f)
             )
-            Text(
-                text = "${(fraction * 100).toInt()}%",
-                style = MaterialTheme.typography.bodySmall,
-                color = WeChatColors.TextSecondary
-            )
+            if (hasTotal) {
+                Text(
+                    text = "${(fraction * 100).toInt()}%",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = WeChatColors.TextSecondary
+                )
+            }
         }
         Spacer(Modifier.height(6.dp))
         Box(
@@ -1017,6 +1249,7 @@ private fun ImageViewerScreen(
     images: List<MediaMeta>,
     index: Int,
     vm: GalleryViewModel,
+    exporting: ExportingState?,
     onClose: () -> Unit,
     onIndexChange: (Int) -> Unit,
     onSlideshow: () -> Unit,
@@ -1209,6 +1442,29 @@ private fun ImageViewerScreen(
             )
         }
 
+        // 查看页盖住了列表，列表上的导出横幅在这里看不到，所以单独给一条
+        exporting?.takeIf { it.id == meta.id }?.let { state ->
+            Row(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 52.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(Color.Black.copy(alpha = 0.6f))
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = if (state.total > 0L) {
+                        "正在导出 ${(state.fraction * 100).toInt()}%"
+                    } else {
+                        "正在导出…"
+                    },
+                    color = Color.White,
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
+        }
+
         Row(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
@@ -1236,11 +1492,15 @@ private fun ImageViewerScreen(
                     modifier = Modifier.size(22.dp)
                 )
             }
-            IconButton(onClick = { onExport(meta) }) {
+            IconButton(
+                onClick = { onExport(meta) },
+                // 这条正在导出时再点没意义，图标淡下去提示「已经在做了」
+                enabled = exporting?.id != meta.id
+            ) {
                 Icon(
                     Icons.Filled.FileDownload,
                     contentDescription = "导出",
-                    tint = Color.White,
+                    tint = if (exporting?.id == meta.id) Color.White.copy(alpha = 0.3f) else Color.White,
                     modifier = Modifier.size(22.dp)
                 )
             }

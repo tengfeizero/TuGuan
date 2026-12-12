@@ -44,6 +44,45 @@ object MediaProbe {
     }
 
     /**
+     * 拿不到 MIME 时按扩展名补一个标准 MIME。
+     *
+     * 这个值会写进元数据，导出时用来决定文件名后缀：留着 `application/octet-stream`
+     * 会导出成 `xxx.octet-stream`，别人打不开。
+     */
+    fun mimeGuess(fileName: String): String? =
+        when (fileName.substringAfterLast('.', "").lowercase()) {
+            "jpg", "jpeg" -> "image/jpeg"
+            "png" -> "image/png"
+            "gif" -> "image/gif"
+            "webp" -> "image/webp"
+            "bmp" -> "image/bmp"
+            "heic" -> "image/heic"
+            "heif" -> "image/heif"
+            "avif" -> "image/avif"
+            "mp3" -> "audio/mpeg"
+            "m4a" -> "audio/mp4"
+            "aac" -> "audio/aac"
+            "flac" -> "audio/flac"
+            "ogg" -> "audio/ogg"
+            "opus" -> "audio/opus"
+            "wav" -> "audio/wav"
+            "amr" -> "audio/amr"
+            "mid" -> "audio/midi"
+            "mka" -> "audio/x-matroska"
+            "mp4" -> "video/mp4"
+            "m4v" -> "video/x-m4v"
+            "mkv" -> "video/x-matroska"
+            "webm" -> "video/webm"
+            "3gp" -> "video/3gpp"
+            "ts" -> "video/mp2t"
+            "mov" -> "video/quicktime"
+            "avi" -> "video/x-msvideo"
+            "flv" -> "video/x-flv"
+            "mpg", "mpeg" -> "video/mpeg"
+            else -> null
+        }
+
+    /**
      * 确认系统有能解这个文件的轨道。没有就抛 [UnsupportedMediaException]。
      *
      * 只要求「至少有一条可解的音轨或视频轨」：某些 MKV 里会带一条

@@ -1,5 +1,8 @@
 package com.tuguan.privategallery.ui
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -9,6 +12,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -34,6 +38,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -54,6 +59,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -99,6 +107,9 @@ fun VideoPlayerScreen(
             resumeHint = controller.positionMs
         }
     )
+
+    // 视频页独占整块屏幕：隐藏状态栏与手势条，Surface 才能一直铺到屏幕顶部和底部
+    ImmersiveWindowEffect()
 
     // 换片或 Surface 就绪时准备。回到前台 Surface 会重建，这条也会重跑，
     // 此时 ViewModel 里有续播位置，attach 会准备好但停下等用户按播放。
@@ -147,7 +158,7 @@ fun VideoPlayerScreen(
         }
     }
 
-    Box(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
@@ -156,6 +167,10 @@ fun VideoPlayerScreen(
                 indication = null
             ) { controlsVisible = !controlsVisible }
     ) {
+        // 画面要按「整块屏幕」的比例铺，而不是按被系统栏啃掉一块之后剩下的区域
+        val displayAspect = maxWidth.value / maxHeight.value
+        LaunchedEffect(displayAspect) { controller.setDisplayAspect(displayAspect) }
+
         AndroidView(
             modifier = Modifier.fillMaxSize(),
             factory = { ctx ->
@@ -286,6 +301,14 @@ fun VideoPlayerScreen(
                         )
                     }
                     Spacer(Modifier.weight(1f))
+                    // 自动判断的比例不中意时，一键换「铺满 / 适应」，不用猜我们的规则
+                    TextButton(onClick = { controller.setFillMode(!controller.isCropping) }) {
+                        Text(
+                            text = if (controller.isCropping) "适应" else "铺满",
+                            color = Color.White.copy(alpha = 0.85f),
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
                     Text(
                         text = "${formatDuration(if (controller.prepared) controller.positionMs else resumeHint)}" +
                             " / ${formatDuration(controller.durationMs)}",
@@ -555,5 +578,43 @@ private fun bindPlaybackLifecycle(
             lifecycleOwner.lifecycle.removeObserver(observer)
             controller.release()
         }
+    }
+}
+
+/**
+ * 播放视频时把状态栏、导航栏一起收起来（沉浸式）。
+ *
+ * 不做这一步，窗口内容区就只到系统栏为止：Surface 再怎么等比缩放，
+ * 屏幕顶部和底部那两条也永远是黑的——看起来就像「画面被压缩在中间」。
+ * 交给 `WindowInsetsController` 统一处理：它在新系统上走 decorFitsSystemWindows，
+ * 在老系统上退化成 SYSTEM_UI_FLAG 那一套，minSdk 26 也照样生效。
+ *
+ * 离开页面时把系统栏和布局方式还原，列表页的 Scaffold 才能继续按安全区排版。
+ */
+@Composable
+private fun ImmersiveWindowEffect() {
+    val context = LocalContext.current
+    val activity = remember(context) { context.findActivity() }
+    DisposableEffect(activity) {
+        val window = activity?.window
+        if (window == null) return@DisposableEffect onDispose { }
+        val bars = WindowCompat.getInsetsController(window, window.decorView)
+        bars.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        bars.hide(WindowInsetsCompat.Type.systemBars())
+        onDispose {
+            bars.show(WindowInsetsCompat.Type.systemBars())
+            WindowCompat.setDecorFitsSystemWindows(window, true)
+        }
+    }
+}
+
+/** 从 Compose 的 Context 往上找到宿主 Activity。 */
+private fun Context.findActivity(): Activity? {
+    var current: Context = this
+    while (true) {
+        if (current is Activity) return current
+        val wrapper = current as? ContextWrapper ?: return null
+        current = wrapper.baseContext
     }
 }
