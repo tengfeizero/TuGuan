@@ -88,8 +88,21 @@ object EnvelopeCrypto {
         Container.encryptStream(key, input, target)
     }
 
-    fun encryptFileToFile(key: SecretKey, source: File, target: File) {
-        FileInputStream(source).use { encryptStreamToFile(key, it, target) }
+    /**
+     * 流式加密：源文件 -> 目标文件。
+     *
+     * [onProgress] 每加密完一块回报一次已处理字节数。导入进度条靠它推进
+     * ——只在文件与文件之间报数的话，一个 3GB 视频会让进度条几分钟不动。
+     */
+    fun encryptFileToFile(
+        key: SecretKey,
+        source: File,
+        target: File,
+        onProgress: ((bytesDone: Long) -> Unit)? = null
+    ) {
+        FileInputStream(source).use { input ->
+            Container.encryptStream(key, input, target, onProgress = onProgress)
+        }
     }
 
     fun decryptToStream(key: SecretKey, file: File, out: OutputStream) {

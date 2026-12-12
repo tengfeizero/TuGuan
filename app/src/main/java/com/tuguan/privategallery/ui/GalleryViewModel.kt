@@ -15,11 +15,29 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 
-/** 导入进度：done/total 用于进度条。 */
+/**
+ * 导入进度。
+ *
+ * 进度条优先按**字节**走：文件数只能告诉你「第几个」，一个 3GB 的视频就足以让
+ * 按文件数算的进度条几分钟纹丝不动。[bytesTotal] 为 0（SAF 给不出大小）时退回按文件数。
+ */
 data class ImportingState(
     val done: Int,
-    val total: Int
-)
+    val total: Int,
+    val bytesDone: Long = 0L,
+    val bytesTotal: Long = 0L,
+    val name: String? = null
+) {
+    val fraction: Float
+        get() = when {
+            bytesTotal > 0L -> (bytesDone.toFloat() / bytesTotal).coerceIn(0f, 1f)
+            total > 0 -> (done.toFloat() / total).coerceIn(0f, 1f)
+            else -> 0f
+        }
+
+    /** 有没有可用的分母。没有就只能显示「不确定进度」。 */
+    val hasTotal: Boolean get() = total > 0
+}
 
 /**
  * 导出进度。[total] 为 0 表示还没读到文件头（正常只有一瞬），此时只显示「准备中」。
@@ -85,10 +103,16 @@ class GalleryViewModel(app: Application) : AndroidViewModel(app) {
     fun import(uris: List<Uri>, folderId: String? = null) = viewModelScope.launch {
         if (uris.isEmpty()) return@launch
         _importing.value = ImportingState(0, uris.size)
-        val result = repository.importMedia(uris, folderId) { done, total, meta ->
-            _importing.value = ImportingState(done, total)
+        val result = repository.importMedia(uris, folderId) { progress ->
+            _importing.value = ImportingState(
+                done = progress.doneFiles,
+                total = progress.totalFiles,
+                bytesDone = progress.bytesDone,
+                bytesTotal = progress.bytesTotal,
+                name = progress.currentName
+            )
             // 每导入一条就加到列表里，不用等全部完成
-            if (meta != null) {
+            progress.meta?.let { meta ->
                 _media.value = (_media.value + meta).sortedByDescending { it.addedAt }
             }
         }
@@ -112,8 +136,14 @@ class GalleryViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun importFolder(treeUri: Uri, folderId: String?, deleteSource: Boolean) = viewModelScope.launch {
         _importing.value = ImportingState(0, 0)
-        val result = repository.importTree(treeUri, folderId, deleteSource) { done, total ->
-            _importing.value = ImportingState(done, total)
+        val result = repository.importTree(treeUri, folderId, deleteSource) { progress ->
+            _importing.value = ImportingState(
+                done = progress.doneFiles,
+                total = progress.totalFiles,
+                bytesDone = progress.bytesDone,
+                bytesTotal = progress.bytesTotal,
+                name = progress.currentName
+            )
         }
         _importing.value = null
         _media.value = repository.getAll()

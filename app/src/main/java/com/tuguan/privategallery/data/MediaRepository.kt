@@ -29,12 +29,34 @@ data class ImportResult(
     val rejected: List<String> = emptyList()
 )
 
+/**
+ * 导入进度。
+ *
+ * 同时给出「第几个文件」和「写了多少字节」：前者用来告诉用户还剩几个，
+ * 后者才是进度条该走的东西——只按文件数算的话，一个 3GB 的视频会让进度条
+ * 从 0% 一直定在那里几分钟，看起来就像卡死了。
+ *
+ * [bytesTotal] 为 0 表示这份来源查不到总大小（某些 SAF 提供方不给 SIZE），
+ * 此时界面应显示「不确定进度」而不是一条不动的条。
+ */
+data class ImportProgress(
+    val doneFiles: Int,
+    val totalFiles: Int,
+    val bytesDone: Long = 0L,
+    val bytesTotal: Long = 0L,
+    val currentName: String? = null,
+    /** 刚导入完成的那一条，用于让列表立刻长出新条目；导入中为 null。 */
+    val meta: MediaMeta? = null
+)
+
 /** 目录树里一条待导入的媒体：[dirSegments] 是相对所选根目录的层级名（含根目录本身）。 */
 private data class TreeMediaEntry(
     val uri: Uri,
     val dirSegments: List<String>,
     val displayName: String,
-    val mimeType: String
+    val mimeType: String,
+    /** 目录列表里读到的字节数；未知（提供方不给）时为 0。 */
+    val size: Long = 0L
 )
 
 /**
@@ -251,7 +273,7 @@ class MediaRepository(private val context: Context) {
     suspend fun importMedia(
         uris: List<Uri>,
         folderId: String? = null,
-        onProgress: (done: Int, total: Int, meta: MediaMeta?) -> Unit = { _, _, _ -> }
+        onProgress: (ImportProgress) -> Unit = {}
     ): ImportResult = withContext(Dispatchers.IO) {
         var imported = 0
         var deleted = 0
@@ -270,10 +292,39 @@ class MediaRepository(private val context: Context) {
             return@withContext ImportResult(0, 0, 0, total)
         }
 
+        // 先把每个文件的大小问清楚，进度条才有分母。查不到的按 0 计，
+        // 全查不到时 bytesTotal 为 0，界面会自动退回「不确定进度」。
+        val sizes = uris.map { querySize(it) ?: 0L }
+        val totalBytes = sizes.sum()
+
+        var baseBytes = 0L
         for ((index, uri) in uris.withIndex()) {
             var meta: MediaMeta? = null
+            val name = queryDisplayName(uri) ?: "第 ${index + 1} 个文件"
+            val size = sizes[index]
+            val base = baseBytes
+            var lastPush = 0L
+
+            fun report(fraction: Float, done: Int = index, finished: MediaMeta? = null) {
+                val now = android.os.SystemClock.uptimeMillis()
+                // 一秒几百次回调会把主线程刷爆，掐到约 15fps；每个文件结束那一次必须报，否则进度条走不到头
+                if (finished == null && now - lastPush < 66) return
+                lastPush = now
+                onProgress(
+                    ImportProgress(
+                        doneFiles = done,
+                        totalFiles = total,
+                        bytesDone = base + (size * fraction.coerceIn(0f, 1f)).toLong(),
+                        bytesTotal = totalBytes,
+                        currentName = name,
+                        meta = finished
+                    )
+                )
+            }
+
+            report(0f)
             try {
-                meta = importOne(uri, folderId, key)
+                meta = importOne(uri, folderId, key) { fraction -> report(fraction) }
                 imported++
                 // 确认落盘成功后才删除原文件，避免丢数据
                 if (deleteSource(uri)) deleted++ else notDeleted++
@@ -283,7 +334,8 @@ class MediaRepository(private val context: Context) {
             } catch (e: Exception) {
                 failed++
             }
-            onProgress(index + 1, total, meta)
+            report(1f, done = index + 1, finished = meta)
+            baseBytes += size
         }
 
         ImportResult(imported, deleted, notDeleted, failed, rejected)
@@ -306,7 +358,7 @@ class MediaRepository(private val context: Context) {
         treeUri: Uri,
         baseFolderId: String? = null,
         removeSource: Boolean = false,
-        onProgress: (done: Int, total: Int) -> Unit = { _, _ -> }
+        onProgress: (ImportProgress) -> Unit = {}
     ): ImportResult = withContext(Dispatchers.IO) {
         var imported = 0
         var deleted = 0
@@ -324,11 +376,14 @@ class MediaRepository(private val context: Context) {
             return@withContext ImportResult(0, 0, 0, 0)
         }
 
+        // 扫描阶段没有任何进展可报，先推一个「在扫目录」的空进度，界面据此显示不确定进度条
+        onProgress(ImportProgress(0, 0))
         val entries = collectTreeMedia(treeUri)
         val total = entries.size
         if (total == 0) {
             return@withContext ImportResult(0, 0, 0, 0, listOf("这个文件夹里没有可导入的图片 / 音频 / 视频"))
         }
+        val totalBytes = entries.sumOf { it.size }
 
         // 只在用户正停留在某个文件夹里时，才把它当作镜像结构的落点（且要求类型一致）
         val baseKind = baseFolderId?.let { fid ->
@@ -349,12 +404,35 @@ class MediaRepository(private val context: Context) {
             return id
         }
 
+        var baseBytes = 0L
         entries.forEachIndexed { index, entry ->
+            val base = baseBytes
+            val size = entry.size
+            var lastPush = 0L
+
+            fun report(fraction: Float, done: Int = index) {
+                val now = android.os.SystemClock.uptimeMillis()
+                if (done <= index && now - lastPush < 66) return
+                lastPush = now
+                onProgress(
+                    ImportProgress(
+                        doneFiles = done,
+                        totalFiles = total,
+                        bytesDone = base + (size * fraction.coerceIn(0f, 1f)).toLong(),
+                        bytesTotal = totalBytes,
+                        currentName = entry.displayName
+                    )
+                )
+            }
+
+            report(0f)
             try {
                 val kind = MediaProbe.kindOf(entry.mimeType, entry.displayName)
                     ?: throw UnsupportedMediaException("不认识的文件类型：${entry.displayName}")
                 val targetFolder = ensureFolder(kind, entry.dirSegments)
-                importOne(entry.uri, targetFolder, key, entry.displayName, entry.mimeType)
+                importOne(entry.uri, targetFolder, key, entry.displayName, entry.mimeType) { fraction ->
+                    report(fraction)
+                }
                 imported++
                 if (removeSource) {
                     if (deleteSource(entry.uri)) deleted++ else notDeleted++
@@ -365,7 +443,8 @@ class MediaRepository(private val context: Context) {
             } catch (e: Exception) {
                 failed++
             }
-            onProgress(index + 1, total)
+            report(1f, done = index + 1)
+            baseBytes += size
         }
 
         ImportResult(imported, deleted, notDeleted, failed, rejected)
@@ -374,13 +453,18 @@ class MediaRepository(private val context: Context) {
     /**
      * 导入单个文件：落临时文件 -> 探测 -> 加密 -> 写索引。
      * 失败时自己清掉临时文件与半成品密文，再把异常抛给调用方决定怎么计数。
+     *
+     * [onFileProgress] 报的是**这个文件自己的**进度（0~1），不是全批进度：
+     * 复制占前 45%，加密占后 55%（两者的耗时大致是这个比例），
+     * 由调用方折算成整批的字节数，进度条才能真正走起来。
      */
     private suspend fun importOne(
         uri: Uri,
         folderId: String?,
         key: SecretKey,
         displayNameHint: String? = null,
-        mimeHint: String? = null
+        mimeHint: String? = null,
+        onFileProgress: ((fraction: Float) -> Unit)? = null
     ): MediaMeta {
         val displayName = displayNameHint
             ?: queryDisplayName(uri)
@@ -396,9 +480,21 @@ class MediaRepository(private val context: Context) {
         try {
             val tmp = File(imageDir, "$id.tmp")
             tempFile = tmp
+            // 复制阶段自己数着字节走，不用 copyTo：否则中途一点进展都报不出来
+            val expected = querySize(uri) ?: 0L
             context.contentResolver.openInputStream(uri)?.use { input ->
                 FileOutputStream(tmp).use { out ->
-                    input.copyTo(out, 64 * 1024)
+                    val buffer = ByteArray(COPY_BUFFER_SIZE)
+                    var copied = 0L
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read <= 0) break
+                        out.write(buffer, 0, read)
+                        copied += read
+                        if (expected > 0L) {
+                            onFileProgress?.invoke(COPY_SHARE * (copied.toFloat() / expected).coerceIn(0f, 1f))
+                        }
+                    }
                     out.flush()
                     out.fd.sync()
                 }
@@ -412,7 +508,12 @@ class MediaRepository(private val context: Context) {
             val probe = MediaProbe.probe(tmp, kind, THUMB_SIZE)
 
             // 流式加密（内存占用恒定），成功后明文只剩这几十毫秒的生命
-            EnvelopeCrypto.encryptFileToFile(key, tmp, imageFile(id))
+            EnvelopeCrypto.encryptFileToFile(key, tmp, imageFile(id)) { done ->
+                if (plainSize > 0L) {
+                    val ratio = (done.toFloat() / plainSize).coerceIn(0f, 1f)
+                    onFileProgress?.invoke(COPY_SHARE + (1f - COPY_SHARE) * ratio)
+                }
+            }
             probe.thumbnail?.let { saveThumb(id, it) }
             tmp.delete()
             tempFile = null
@@ -1062,7 +1163,9 @@ class MediaRepository(private val context: Context) {
                             uri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId),
                             dirSegments = segments,
                             displayName = name,
-                            mimeType = mime
+                            mimeType = mime,
+                            // 顺手把大小记下来：进度条的分母靠它，不用再逐个文件查一遍
+                            size = if (c.isNull(3)) 0L else c.getLong(3)
                         )
                     )
                 }
@@ -1095,6 +1198,19 @@ class MediaRepository(private val context: Context) {
         return cursor?.use {
             val index = it.getColumnIndex(OpenableColumns.DISPLAY_NAME)
             if (index >= 0 && it.moveToFirst()) it.getString(index) else null
+        }
+    }
+
+    /** 文件的字节数；提供方不给这一列（或查询失败）时返回 null。 */
+    private fun querySize(uri: Uri): Long? {
+        val cursor: android.database.Cursor? = try {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)
+        } catch (_: Exception) {
+            null
+        }
+        return cursor?.use {
+            val index = it.getColumnIndex(OpenableColumns.SIZE)
+            if (index >= 0 && it.moveToFirst() && !it.isNull(index)) it.getLong(index) else null
         }
     }
 
@@ -1240,6 +1356,15 @@ class MediaRepository(private val context: Context) {
     private companion object {
         const val THUMB_SIZE = 240
         const val PREVIEW_SIZE = 2048
+
+        /** 复制源文件时的块大小：太小会频繁回调，太大又让进度条一格一格跳。 */
+        const val COPY_BUFFER_SIZE = 256 * 1024
+
+        /**
+         * 单个文件的进度里，「复制」占的比例。
+         * 复制是纯粹的磁盘 / SAF 搬运，加密是 AES-GCM 逐块算；两者耗时大致 4.5 : 5.5。
+         */
+        const val COPY_SHARE = 0.45f
 
         /** 文件夹最多套多少层：手机屏幕上再深也没有可读性了。 */
         const val MAX_FOLDER_DEPTH = 16

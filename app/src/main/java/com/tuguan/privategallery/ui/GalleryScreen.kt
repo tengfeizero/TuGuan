@@ -52,6 +52,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -77,6 +78,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -1195,16 +1197,18 @@ private fun ExportProgressBanner(progress: ExportingState) {
     }
 }
 
-/** 导入进行中的细进度条，逐条推进，列表同步长出新条目。 */
+/**
+ * 导入进行中的细进度条。
+ *
+ * 关键点是**按字节走**：以前只按「第几个文件」推进，导入一个 3GB 的视频时
+ * 进度条会从 0% 一直定住好几分钟，看着像卡死。现在一个文件内部也会连续推进
+ *（复制 45% + 加密 55%），并显示当前文件名与已处理大小。
+ * 来源给不出总大小时退化成不确定进度——至少让用户看到它还在动。
+ */
 @Composable
 private fun ImportProgressBanner(progress: ImportingState) {
-    // 整目录导入要先扫一遍目录才知道总数，这期间 total 为 0
-    val hasTotal = progress.total > 0
-    val fraction = if (hasTotal) {
-        (progress.done.toFloat() / progress.total).coerceIn(0f, 1f)
-    } else {
-        0f
-    }
+    val scanning = progress.total == 0
+    val sizeKnown = progress.bytesTotal > 0L
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -1213,35 +1217,73 @@ private fun ImportProgressBanner(progress: ImportingState) {
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
-                text = if (hasTotal) "正在导入 ${progress.done}/${progress.total}" else "正在扫描文件夹…",
+                text = if (scanning) "正在扫描文件夹…" else "正在导入 ${progress.done}/${progress.total}",
                 style = MaterialTheme.typography.bodySmall,
                 color = WeChatColors.TextSecondary,
                 modifier = Modifier.weight(1f)
             )
-            if (hasTotal) {
+            if (!scanning) {
                 Text(
-                    text = "${(fraction * 100).toInt()}%",
+                    text = "${(progress.fraction * 100).toInt()}%",
                     style = MaterialTheme.typography.bodySmall,
                     color = WeChatColors.TextSecondary
                 )
             }
         }
+        if (progress.name != null) {
+            Spacer(Modifier.height(4.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = progress.name,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = WeChatColors.TextPrimary.copy(alpha = 0.8f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                if (sizeKnown) {
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = "${compactSize(progress.bytesDone)} / ${compactSize(progress.bytesTotal)}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = WeChatColors.TextSecondary
+                    )
+                }
+            }
+        }
         Spacer(Modifier.height(6.dp))
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(2.dp)
-                .clip(RoundedCornerShape(1.dp))
-                .background(WeChatColors.Divider)
-        ) {
-            Box(
+        if (scanning) {
+            // 不确定进度：一段绿色在灰槽里匀速滑过，明确表示「还在干活」
+            LinearProgressIndicator(
                 modifier = Modifier
-                    .fillMaxWidth(fraction)
-                    .fillMaxHeight()
-                    .background(WeChatColors.Green)
+                    .fillMaxWidth()
+                    .height(3.dp)
+                    .clip(RoundedCornerShape(2.dp)),
+                color = WeChatColors.Green,
+                trackColor = WeChatColors.Divider,
+                strokeCap = StrokeCap.Round
+            )
+        } else {
+            LinearProgressIndicator(
+                progress = { progress.fraction },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(3.dp)
+                    .clip(RoundedCornerShape(2.dp)),
+                color = WeChatColors.Green,
+                trackColor = WeChatColors.Divider,
+                strokeCap = StrokeCap.Round
             )
         }
     }
+}
+
+/** 进度条上的短数字：12.4M / 1.2G，不占地方也不丢精度。 */
+private fun compactSize(bytes: Long): String = when {
+    bytes >= 1L shl 30 -> "%.1fG".format(bytes / 1024.0 / 1024 / 1024)
+    bytes >= 1L shl 20 -> "%.1fM".format(bytes / 1024.0 / 1024)
+    bytes >= 1024 -> "%.0fK".format(bytes / 1024.0)
+    else -> "${bytes}B"
 }
 
 @Composable
